@@ -2102,23 +2102,27 @@ const m16LegacyOut = await m16LegacyTools.get('fish_init').execute({ name: '阿�
 assert.match(m16LegacyOut, /没登记成：发现 2 条同名的旧心跳任务/);
 assert.equal(m16LegacySched.tasks.length, 2);
 assert.deepEqual(m16LegacySched.tasks.map((t) => t.id).sort(), ['old-1', 'old-2']);
-// M39：出现过同名多条歧义后要永久人工确认；即使之后只剩一条，也不能把它当自己的旧任务自动认领/删除
+// M39/H24-B-R：出现过同名多条歧义后要人工确认；旧任务没清理完不能建新心跳，免得重复醒来
 assert.equal(readFish(path.join(m16LegacyWs, 'dafeiyu')).legacyWakeName, '阿旧');
 assert.equal(readFish(path.join(m16LegacyWs, 'dafeiyu')).legacyWakeState, 'needsReview');
 const m16LegacyRetry = await m16LegacyTools.get('fish_init').execute({ name: '阿旧', user_name: '阿明', sleep_start: '01:00', sleep_end: '09:00', wake_enabled: true }, instExec);
-assert.match(m16LegacyRetry, /检测到旧心跳迁移需要人工确认/);
-assert.equal(m16LegacySched.tasks.length, 3, '歧义后可以建自己的新心跳，但旧任务必须都留着');
-assert.ok(m16LegacySched.tasks.some((t) => t.id === 'old-1'));
-assert.ok(m16LegacySched.tasks.some((t) => t.id === 'old-2'));
-// 用户删掉多余一条后再试：剩下那条无标识旧任务也不能自动认领
+assert.match(m16LegacyRetry, /心跳迁移还需要人工确认/);
+assert.equal(m16LegacySched.tasks.length, 2, '歧义未清理前不能建新心跳');
+assert.deepEqual(m16LegacySched.tasks.map((t) => t.id).sort(), ['old-1', 'old-2']);
+// 用户删掉多余一条后只剩一条同名旧任务，仍不能自动认领，也不能建新心跳
 m16LegacySched.tasks = m16LegacySched.tasks.filter((t) => t.id !== 'old-1');
+const m16LegacyRetry2 = await m16LegacyTools.get('fish_init').execute({ name: '阿旧', user_name: '阿明', sleep_start: '01:00', sleep_end: '09:00', wake_enabled: true }, instExec);
+assert.match(m16LegacyRetry2, /心跳迁移还需要人工确认/);
+assert.equal(m16LegacySched.tasks.length, 1);
+assert.ok(m16LegacySched.tasks.some((t) => t.id === 'old-2'), '歧义后不能再自动认领剩下的同名旧任务');
+assert.equal(readFish(path.join(m16LegacyWs, 'dafeiyu')).legacyWakeState, 'needsReview');
+// 人工把旧任务清理干净后，才允许新建
+m16LegacySched.tasks = [];
 const m16LegacyDone = await m16LegacyTools.get('fish_init').execute({ name: '阿旧', user_name: '阿明', sleep_start: '01:00', sleep_end: '09:00', wake_enabled: true }, instExec);
 assert.match(m16LegacyDone, /已登记：每天/);
-assert.match(m16LegacyDone, /人工确认/);
-assert.equal(m16LegacySched.tasks.length, 2);
-assert.ok(m16LegacySched.tasks.some((t) => t.id === 'old-2'), '歧义后不能再自动认领剩下的同名旧任务');
-assert.equal(readFish(path.join(m16LegacyWs, 'dafeiyu')).legacyWakeName, '阿旧');
-assert.equal(readFish(path.join(m16LegacyWs, 'dafeiyu')).legacyWakeState, 'needsReview');
+assert.equal(m16LegacySched.tasks.length, 1);
+assert.equal(readFish(path.join(m16LegacyWs, 'dafeiyu')).legacyWakeName, undefined);
+assert.equal(readFish(path.join(m16LegacyWs, 'dafeiyu')).legacyWakeState, undefined);
 
 // H2：关闭心跳时若有分不清的无标识旧任务，不能报关闭成功
 const m16CloseWs = extraDir('fish-pond-m16close-');
@@ -2960,7 +2964,7 @@ process.env.DSH_HOME = h5drOldHome;
 
 // 包元数据：版本与 locale Markdown 导出
 const pkgExports = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-assert.equal(pkgExports.version, '0.8.8');
+assert.equal(pkgExports.version, '0.8.9');
 assert.equal(pkgExports.exports['./locale/*.md'], './locale/*.md');
 
 // 工程约束：engines 与 locale 里不作出绝对“不联网”承诺
