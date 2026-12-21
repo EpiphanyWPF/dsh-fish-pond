@@ -13,6 +13,8 @@ import { recentChat, rollRecentChat, refreshTempState, formatTempMd } from '../l
 import { importSessions } from '../lib/import.js';
 import { sessionsDirName } from '../lib/util.js';
 import { scanText } from '../lib/content-filter.js';
+import { isAutoUserText, readSessionTextResult } from '../lib/session-io.js';
+import { acquireLock, releaseLock } from '../lib/lock.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fish-pond-test-'));
 const root = path.join(tmp, 'dafeiyu');
@@ -295,7 +297,7 @@ const sessionDir = path.join(oldWsPath, 'session-1a951173-0000-0000');
 fs.mkdirSync(sessionDir, { recursive: true });
 const t0 = Date.parse('2026-12-10T09:00:00+08:00');
 const rawLines = [
-  JSON.stringify({ type: 'session', session: 1 }),
+  JSON.stringify({ type: 'session', session: 1, agentPreset: 'fish-pond' }),
   JSON.stringify({ type: 'user/message', time: t0, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '我叫阿明，最喜欢看鲸鱼。' }] } }),
   JSON.stringify({ type: 'assistant/message', time: t0 + 1000, data: { message: { content: [{ type: 'text', text: '记住啦，阿明。' }] } } }),
   JSON.stringify({ type: 'user/message', time: t0 + 2000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Time sampled while preparing turn 1' }] } }),
@@ -359,7 +361,7 @@ const liveSessionDir = path.join(tmpHome, 'sessions', `--${tmp.replace(/[:\\/]+/
 fs.mkdirSync(liveSessionDir, { recursive: true });
 const nowMs = Date.now();
 const liveLines = [
-  JSON.stringify({ type: 'session', session: 1 }),
+  JSON.stringify({ type: 'session', session: 1, agentPreset: 'fish-pond' }),
   JSON.stringify({ type: 'user/message', time: nowMs - 120000, data: { source: { kind: 'time-context' }, content: [{ type: 'text', text: 'Time sampled while preparing turn 1' }] } }),
   JSON.stringify({ type: 'user/message', time: nowMs - 90000, data: { source: { kind: 'schedule' }, content: [{ type: 'text', text: '[SCHEDULE REMINDER]\n【鱼塘心跳】' }] } }),
   JSON.stringify({ type: 'user/message', time: nowMs - 60000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '今天去看海豚表演吗？' }] } }),
@@ -631,6 +633,9 @@ assert.deepEqual(h3bErr.partial.written, ['memory/corrections.md']);
 assert.deepEqual(h3bErr.partial.rollbackFailed, ['memory/corrections.md']);
 assert.match(h3bErr.message, /回滚也没全成/);
 assert.equal(fs.readFileSync(h3bLt, 'utf8'), h3bLtBefore);
+// M3：回滚失败时 WAL 必须留着（下次提交会按它补齐）；这里手工清掉再测工具层的 partial 报告。
+assert.ok(fs.existsSync(path.join(h3bRoot, 'memory', '.commit-txn.json')));
+fs.rmSync(path.join(h3bRoot, 'memory', '.commit-txn.json'), { force: true });
 
 // H3c：工具层 catch 按 partial 如实报告，不能谎称“一条都没写”
 fs.writeFileSync(h3bCorr, h3bCorrBefore);
@@ -1408,7 +1413,7 @@ const m12Dir = path.join(m12Home, 'sessions', sessionsDirName(m12Cwd));
 const m12Base = Date.parse('2026-12-20T10:00:00');
 try {
   process.env.DSH_HOME = m12Home;
-  putSession(m12Dir, 'm12', jsonl({ type: 'session' }, [
+  putSession(m12Dir, 'm12', jsonl({ type: 'session', agentPreset: 'fish-pond' }, [
     mkUser('去看海豚表演吗', m12Base), mkBot('好啊，去看海豚。', m12Base + 1000),
     mkUser('顺便买橘子', m12Base + 2000), mkBot('行，买橘子。', m12Base + 3000),
   ]), 'session.v4.jsonl', Date.now());
@@ -1606,9 +1611,206 @@ const emojiSearch = searchMemory(emojiRoot, '🐟', { limit: 3 });
 assert.equal(emojiSearch.total, 1);
 assert.match(emojiSearch.hits[0].snippet, /🐟/);
 
+// 15. 第四轮回归：H1–H4、锁/WAL 生命周期、M 系列关键修复
+// M1：锁释放核对 owner；别人的锁不能被 releaseLock 删掉，活进程的锁不算过期
+const lockRoot = extraDir('fish-pond-lock-');
+const lockFile = path.join(lockRoot, 'memory', '.commit.lock');
+fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+const lockPayload = { version: 2, pid: process.pid, host: 'another-host', token: 'other-token', at: Date.now(), beatAt: Date.now() };
+fs.writeFileSync(lockFile, JSON.stringify(lockPayload));
+assert.ok(fs.existsSync(lockFile));
+// H1/H2：新提交拿不到锁时，不能读改写、也不能提前消耗 WAL
+write(lockRoot, 'memory/long-term.md', '# long-term\n\n## 我记得的事\n\n');
+const lkWal = path.join(lockRoot, 'memory', '.commit-txn.json');
+fs.writeFileSync(lkWal, JSON.stringify({
+  version: 2, txid: 'tx-lock-wait', files: [{ rel: 'memory/long-term.md', text: '# long-term\n\n## 我记得的事\n\n- 等锁期间不能重放。\n' }], log: null,
+}));
+const lkErr = captureError(() => commitRecords(lockRoot, [
+  { kind: 'longterm', action: 'insert', section: '我记得的事', date: '2026-12-21', body: '锁外提交。', source: 'agent', evidence: '测试' },
+], { lockTimeoutMs: 80, lockRetryMs: 10 }));
+assert.ok(lkErr);
+assert.match(lkErr.message, /正忙|锁/);
+assert.ok(fs.existsSync(lkWal), '拿不到锁时 WAL 必须原样留着');
+assert.doesNotMatch(fs.readFileSync(path.join(lockRoot, 'memory', 'long-term.md'), 'utf8'), /等锁期间不能重放/);
+fs.rmSync(lockFile, { force: true });
+const lockFresh = acquireLock(lockFile, { timeoutMs: 500 });
+assert.ok(lockFresh);
+const lockFreshInfo = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+fs.writeFileSync(lockFile, JSON.stringify({ ...lockFreshInfo, token: 'tampered-token' }));
+lockFresh.release();
+assert.ok(fs.existsSync(lockFile), '释放时 token 不符不能删别人的锁');
+releaseLock(lockFresh);
+assert.ok(fs.existsSync(lockFile));
+fs.rmSync(lockFile, { force: true });
+const lkAfter = commitRecords(lockRoot, [
+  { kind: 'longterm', action: 'insert', section: '我记得的事', date: '2026-12-21', body: '拿到锁后的提交。', source: 'agent', evidence: '测试' },
+]);
+assert.match(lkAfter.message, /上次中断的提交已补齐/);
+assert.match(fs.readFileSync(path.join(lockRoot, 'memory', 'long-term.md'), 'utf8'), /等锁期间不能重放/);
+// M2：同 txid 多条流水按“还差几行”补；末尾半截行安全丢弃
+const halfRoot = extraDir('fish-pond-wal-half-');
+write(halfRoot, 'memory/commit-log.jsonl', `${JSON.stringify({ txid: 'tx-half', index: 1, kind: 'journal' })}\n{"txid":"tx-half","index":2,"kind":`);
+write(halfRoot, 'memory/.commit-txn.json', JSON.stringify({
+  version: 2,
+  txid: 'tx-half',
+  files: [],
+  log: {
+    rel: 'memory/commit-log.jsonl',
+    txid: 'tx-half',
+    text: `${JSON.stringify({ txid: 'tx-half', index: 1, kind: 'journal' })}\n${JSON.stringify({ txid: 'tx-half', index: 2, kind: 'journal' })}\n`,
+  },
+}));
+commitRecords(halfRoot, [{ kind: 'journal', body: 'M2 之后的正常提交', source: 'user' }]);
+const halfLog = fs.readFileSync(path.join(halfRoot, 'memory', 'commit-log.jsonl'), 'utf8');
+assert.equal((halfLog.match(/tx-half/g) || []).length, 2);
+assert.doesNotMatch(halfLog, /"kind":\s*$/m);
+assert.ok(halfLog.trimEnd().split('\n').every((l) => { try { JSON.parse(l); return true; } catch { return false; } }), '半截行要丢掉');
+// H3：force=true 清空旧正文重导全部符合条件会话；默认 20 场上限不缩水
+const h3rBase = extraDir('fish-pond-h3-import-');
+const h3rHome = path.join(h3rBase, 'home');
+const h3rCwd = path.join(h3rBase, 'ws');
+const h3rRoot = path.join(h3rBase, 'pond');
+const h3rDir = path.join(h3rHome, 'sessions', sessionsDirName(h3rCwd));
+const h3rNow = Date.now();
+for (let i = 0; i < 23; i++) {
+  putSession(h3rDir, `h3-${i}`, jsonl({ type: 'session', agentPreset: 'fish-pond' }, [
+    mkUser(`批量会话第${i + 1}句`, h3rNow - (30 - i) * 60000),
+    mkBot(`批量第${i + 1}答`, h3rNow - (30 - i) * 60000 + 1000),
+  ]), 'session.v4.jsonl', h3rNow - (30 - i) * 60000);
+}
+const h3r1 = importSessions(h3rRoot, { dshHome: h3rHome, workspaceCwd: h3rCwd, presetId: 'fish-pond' });
+assert.match(h3r1.message, /捞了 20 场/);
+const h3r2 = importSessions(h3rRoot, { dshHome: h3rHome, workspaceCwd: h3rCwd, presetId: 'fish-pond' });
+assert.match(h3r2.message, /捞了 3 场/, '分页继续导，历史不缩水');
+const h3rBody = path.join(h3rRoot, 'memory', 'imported-sessions.md');
+const h3rAllText = fs.readFileSync(h3rBody, 'utf8');
+fs.writeFileSync(h3rBody, `${h3rAllText}\n旧残留内容不要留\n`);
+const h3rForce = importSessions(h3rRoot, { dshHome: h3rHome, workspaceCwd: h3rCwd, presetId: 'fish-pond', force: true });
+assert.match(h3rForce.message, /捞了 23 场/, 'force 要重导全部，不能被旧标记/旧清单挡住，也不能被默认 20 场截断');
+const h3rForcedText = fs.readFileSync(h3rBody, 'utf8');
+assert.doesNotMatch(h3rForcedText, /旧残留内容不要留/);
+assert.match(h3rForcedText, /批量会话第1句/);
+assert.match(h3rForcedText, /批量会话第23句/);
+// H4：同工作区同预设、不同 dataDir 的两条鱼不共享会话；无预设默认不收；配置坏了也不取消过滤
+const h4rBase = extraDir('fish-pond-h4-scope-');
+const h4rHome = path.join(h4rBase, 'home');
+const h4rCwd = path.join(h4rBase, 'ws');
+const h4rA = path.join(h4rCwd, 'pond-a');
+const h4rB = path.join(h4rCwd, 'pond-b');
+fs.mkdirSync(h4rA, { recursive: true });
+fs.mkdirSync(h4rB, { recursive: true });
+write(h4rA, 'fish.json', JSON.stringify({ name: '阿甲', presetId: 'fish-pond', pondId: 'pond-aaaa', dataDir: 'pond-a' }));
+write(h4rB, 'fish.json', JSON.stringify({ name: '阿乙', presetId: 'fish-pond', pondId: 'pond-bbbb', dataDir: 'pond-b' }));
+const h4rDir = path.join(h4rHome, 'sessions', sessionsDirName(h4rCwd));
+const h4rT = h3rNow - 3600000;
+putSession(h4rDir, 'h4-a', jsonl({ type: 'session', agentPreset: 'fish-pond' }, [
+  mkUser('只属于阿甲鱼窝的鲸鱼故事 pond-aaaa', h4rT), mkBot('阿甲记住了', h4rT + 1000),
+]), 'session.v4.jsonl', h4rT + 2000);
+putSession(h4rDir, 'h4-b', jsonl({ type: 'session', agentPreset: 'fish-pond' }, [
+  mkUser('只属于阿乙鱼窝的海獭故事 pond-bbbb', h4rT + 60000), mkBot('阿乙记住了', h4rT + 61000),
+]), 'session.v4.jsonl', h4rT + 62000);
+putSession(h4rDir, 'h4-old', jsonl({ type: 'session' }, [
+  mkUser('没有预设的老会话：企鹅故事 pond-aaaa', h4rT + 120000), mkBot('老会话的回答', h4rT + 121000),
+]), 'session.v4.jsonl', h4rT + 122000);
+const prevHome = process.env.DSH_HOME;
+process.env.DSH_HOME = h4rHome;
+try {
+  const aChat = recentChat(h4rA, h4rCwd, { rounds: 20, digestRounds: 0, presetId: 'fish-pond' });
+  const aWords = aChat.rounds.map((r) => r.user).join('\n');
+  assert.match(aWords, /鲸鱼故事/);
+  assert.doesNotMatch(aWords, /海獭故事/);
+  assert.doesNotMatch(aWords, /企鹅故事/, '无预设旧会话默认不收');
+  const bChat = recentChat(h4rB, h4rCwd, { rounds: 20, digestRounds: 0, presetId: 'fish-pond' });
+  assert.doesNotMatch(bChat.rounds.map((r) => r.user).join('\n'), /鲸鱼故事/);
+  assert.match(bChat.rounds.map((r) => r.user).join('\n'), /海獭故事/);
+  const withOld = recentChat(h4rA, h4rCwd, { rounds: 20, digestRounds: 0, presetId: 'fish-pond', includeUnpreset: true });
+  assert.match(withOld.rounds.map((r) => r.user).join('\n'), /企鹅故事/);
+  // 配置读坏：presetId 不能回落成空串（取消过滤）
+  const h4rBad = path.join(h4rCwd, 'pond-broken');
+  fs.mkdirSync(h4rBad, { recursive: true });
+  write(h4rBad, 'fish.json', '{坏掉的 JSON');
+  const badChat = recentChat(h4rBad, h4rCwd, { rounds: 20, digestRounds: 0 });
+  const badWords = badChat.rounds.map((r) => r.user).join('\n');
+  assert.doesNotMatch(badWords, /企鹅故事/);
+  assert.doesNotMatch(badWords, /海獭故事/);
+} finally {
+  process.env.DSH_HOME = prevHome;
+}
+// M13：尾帧截断有标记，解密文本仍可读；M15：正文提到自动消息标记不算自动轮
+const truncFile = path.join(h4rBase, 'trunc.v4.jsonl.zstd');
+const truncFrames = [zstdCompressSync(Buffer.from('{"type":"session","agentPreset":"fish-pond"}\n')), Buffer.from('garbage-tail')];
+fs.writeFileSync(truncFile, Buffer.concat(truncFrames));
+const truncRes = readSessionTextResult(truncFile);
+assert.equal(truncRes.truncated, true);
+assert.match(truncRes.text, /agentPreset/);
+assert.equal(isAutoUserText('聊聊 [SCHEDULE REMINDER] 这个系统吧'), false);
+assert.equal(isAutoUserText('[SCHEDULE REMINDER]\n【鱼塘心跳】'), true);
+// M14：会话头跨 zstd 帧也能读到预设，正常参与归属
+const hdrBase = extraDir('fish-pond-hdr-');
+const hdrHome = path.join(hdrBase, 'home');
+const hdrCwd = path.join(hdrBase, 'ws');
+const hdrRoot = path.join(hdrBase, 'pond');
+fs.mkdirSync(hdrRoot, { recursive: true });
+write(hdrRoot, 'fish.json', JSON.stringify({ name: '阿帧', presetId: 'fish-pond', pondId: 'pond-frame' }));
+const hdrDir = path.join(hdrHome, 'sessions', sessionsDirName(hdrCwd));
+const hdrLine = JSON.stringify({ type: 'session', agentPreset: 'fish-pond' });
+const hdrSession = path.join(hdrDir, 'hdr-1');
+fs.mkdirSync(hdrSession, { recursive: true });
+fs.writeFileSync(path.join(hdrSession, 'session.v4.jsonl.zstd'), Buffer.concat([
+  zstdCompressSync(Buffer.from(hdrLine.slice(0, 15))),
+  zstdCompressSync(Buffer.from(`${hdrLine.slice(15)}\n${JSON.stringify(mkUser('跨帧头部的海豚', h3rNow - 60000))}\n${JSON.stringify(mkBot('看到了', h3rNow - 59000))}\n`)),
+]));
+process.env.DSH_HOME = hdrHome;
+try {
+  const hdrChat = recentChat(hdrRoot, hdrCwd, { rounds: 5, digestRounds: 0, presetId: 'fish-pond' });
+  assert.match(hdrChat.rounds.map((r) => r.user).join('\n'), /跨帧头部的海豚/);
+} finally {
+  process.env.DSH_HOME = prevHome;
+}
+// M18：过期的临时状态不参与搜索；L4：导入标记不进搜索正文
+const stRoot = extraDir('fish-pond-stale-');
+write(stRoot, 'memory/temp-state.json', JSON.stringify({ expiresAt: Date.now() - 1000 }));
+write(stRoot, 'memory/temp-state.md', '# 临时状态\n\n已经过期的独角兽话题\n');
+write(stRoot, 'memory/imported-sessions.md', '# 旧会话导入\n\n## 旧会话 abc\n\n真对话：海龟。\n\n<!-- fish-import: {"key":"x/y","cursor":3} -->\n');
+assert.equal(searchMemory(stRoot, '独角兽', { limit: 5 }).total, 0);
+assert.equal(searchMemory(stRoot, 'fish-import', { limit: 5 }).total, 0);
+write(stRoot, 'memory/temp-state.json', JSON.stringify({ expiresAt: Date.now() + 60000 }));
+assert.equal(searchMemory(stRoot, '独角兽', { limit: 5 }).total, 1);
+// L1/L9/M17：null JSON 报坏，过期临时状态不算异常，拿不到定时服务不报“都正常”
+const chkRoot = extraDir('fish-pond-check-null-');
+write(chkRoot, 'fish.json', 'null');
+write(chkRoot, 'state.json', '{}');
+write(chkRoot, 'persona.md', '# 我是谁\n');
+write(chkRoot, 'memory/long-term.md', '# long-term\n');
+write(chkRoot, 'memory/details.md', '# details\n');
+write(chkRoot, 'memory/corrections.md', '# 更正\n');
+write(chkRoot, 'wake.md', '# wake\n');
+write(chkRoot, 'thread.md', '# thread\n');
+write(chkRoot, 'half.md', '# half\n');
+write(chkRoot, 'interest.md', '# interest\n');
+write(chkRoot, 'feed/inbox.md', '# 投喂\n');
+write(chkRoot, 'brief.md', 'brief');
+write(chkRoot, 'memory/temp-state.json', JSON.stringify({ expiresAt: 1 }));
+const chkNull = await checkPond(chkRoot, { now: new Date() });
+assert.match(chkNull, /fish\.json：JSON 是 null/);
+assert.doesNotMatch(chkNull, /\[!\] 临时状态已过期/);
+assert.doesNotMatch(chkNull, /体检完：都正常/);
+assert.match(chkNull, /\[--\] 拿不到定时服务/);
+// 没有别的毛病、只缺定时服务时，也不能报“都正常”
+const chkClean = extraDir('fish-pond-check-clean-');
+for (const rel of ['persona.md', 'memory/long-term.md', 'memory/details.md', 'memory/corrections.md', 'wake.md', 'thread.md', 'half.md', 'interest.md', 'feed/inbox.md', 'brief.md', 'state.json']) write(chkClean, rel, rel.endsWith('.json') ? '{}' : '# ok\n');
+write(chkClean, 'fish.json', '{"name":"小蓝"}');
+write(chkClean, 'memory/imported-sessions.md', '# 旧会话导入\n');
+const chkNoSched = await checkPond(chkClean, { now: new Date() });
+assert.match(chkNoSched, /拿不到定时服务/);
+assert.doesNotMatch(chkNoSched, /体检完：都正常/);
+// M6：没有 xxx 时 adult 上下文不触发 xxx 命中
+assert.equal(scanText('成年人也可以看 AV 接口文档').blocked, false);
+assert.equal(scanText('xxx 视频').blocked, true);
+
 // 包元数据：版本与 locale Markdown 导出
 const pkgExports = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-assert.equal(pkgExports.version, '0.7.0');
+assert.equal(pkgExports.version, '0.8.0');
 assert.equal(pkgExports.exports['./locale/*.md'], './locale/*.md');
 
 // 工程约束：engines 与 locale 里不作出绝对“不联网”承诺
