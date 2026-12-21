@@ -18,6 +18,9 @@ import { isAutoUserText, isSystemText, parseSessionMessages, readSessionTextResu
 import { acquireLock, releaseLock, runWithLock, normalizeLockKey } from '../lib/lock.js';
 import { createSessionScope, claimsFilePath } from '../lib/pond-scope.js';
 
+const oldDshHomeEnv = process.env.DSH_HOME;
+const smokeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fish-pond-home-'));
+process.env.DSH_HOME = smokeHome;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fish-pond-test-'));
 const root = path.join(tmp, 'dafeiyu');
 const tools = new Map();
@@ -2764,4 +2767,7 @@ for (const d of extraDirs) fs.rmSync(d, { recursive: true, force: true });
 fs.rmSync(tmp, { recursive: true, force: true });
 fs.rmSync(tmp2, { recursive: true, force: true });
 fs.rmSync(tmp3, { recursive: true, force: true });
+if (oldDshHomeEnv === undefined) delete process.env.DSH_HOME;
+else process.env.DSH_HOME = oldDshHomeEnv;
+fs.rmSync(smokeHome, { recursive: true, force: true });
 console.log('smoke: all passed');
