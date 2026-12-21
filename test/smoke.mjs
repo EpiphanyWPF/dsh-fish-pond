@@ -14,7 +14,7 @@ import { recentChat, rollRecentChat, refreshTempState, formatTempMd } from '../l
 import { importSessions } from '../lib/import.js';
 import { sessionsDirName } from '../lib/util.js';
 import { scanText } from '../lib/content-filter.js';
-import { isAutoUserText, readSessionTextResult } from '../lib/session-io.js';
+import { isAutoUserText, isSystemText, readSessionTextResult } from '../lib/session-io.js';
 import { acquireLock, releaseLock } from '../lib/lock.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fish-pond-test-'));
@@ -608,6 +608,7 @@ const installPartialPatch = () => {
   corrTempWrites = 0;
   fs.writeFileSync = function patchedWrite(file, data, ...rest) {
     const s = String(file);
+    if (s.includes(`${path.sep}backups${path.sep}`)) return realWrite.call(this, file, data, ...rest);
     if (s.includes('long-term.md.') && s.endsWith('.tmp')) throw new Error('simulated long-term write failure');
     if (s.includes('corrections.md.') && s.endsWith('.tmp')) {
       corrTempWrites++;
@@ -2178,9 +2179,224 @@ assert.equal(h3wRes.ok, false);
 assert.match(h3wRes.message, /旧心跳没动/);
 assert.deepEqual(h3wSched.tasks.map((t) => t.id), ['old-own'], '核对失败后旧心跳必须还在、坏的新任务要删掉');
 
+// 0.8.4 中项回归
+// M1：fish_init 锁内先重放遗留 WAL，再更新长期记忆里的身份句
+const m1rWs = extraDir('fish-pond-m1rec-');
+const m1rSched = makeSchedule();
+const m1rTools = toolsFor(m1rSched, m1rWs, 'dafeiyu', 'fish-pond');
+const m1rRootDir = path.join(m1rWs, 'dafeiyu');
+fs.mkdirSync(path.join(m1rRootDir, 'memory'), { recursive: true });
+fs.writeFileSync(path.join(m1rRootDir, 'memory', '.commit-txn.json'), JSON.stringify({
+  version: 2,
+  txid: 'tx-m1r',
+  files: [{ rel: 'memory/long-term.md', text: '# 长期\n\n## 我是谁\n\n- 小旧，住在旧主人电脑里的一条鱼。\n' }],
+}));
+const m1rOut = await m1rTools.get('fish_init').execute({ name: '小新', user_name: '新主人', sleep_start: '01:00', sleep_end: '09:00' }, instExec);
+assert.match(m1rOut, /初始化前：上次中断的提交已补齐/);
+assert.ok(!fs.existsSync(path.join(m1rRootDir, 'memory', '.commit-txn.json')), '初始化后 WAL 应已清掉');
+const m1rLong = fs.readFileSync(path.join(m1rRootDir, 'memory', 'long-term.md'), 'utf8');
+assert.match(m1rLong, /- 小新，住在新主人电脑里的一条鱼。/);
+
+// M2：同一鱼窝两个 fish_init 并发，心跳串行后只留一条
+const m2rWs = extraDir('fish-pond-m2rec-');
+const m2rSched = makeSchedule();
+const m2rCreate = m2rSched.create.bind(m2rSched);
+m2rSched.create = async function (request) {
+  await new Promise((r) => setTimeout(r, 30));
+  return m2rCreate(request);
+};
+const m2rTools = toolsFor(m2rSched, m2rWs, 'dafeiyu', 'fish-pond');
+await Promise.all([
+  m2rTools.get('fish_init').execute({ name: '小蓝', sleep_start: '01:00', sleep_end: '09:00' }, instExec),
+  m2rTools.get('fish_init').execute({ name: '小蓝', sleep_start: '01:00', sleep_end: '09:00' }, instExec),
+]);
+assert.equal(m2rSched.tasks.length, 1, '并发 fish_init 后只能有一条心跳');
+assert.equal(readFish(path.join(m2rWs, 'dafeiyu')).wakeTaskId, m2rSched.tasks[0].id);
+
+// M5：多行人设含空行/#标题/带冒号子项仍能自动更新；手改后同一块跳过
+const m5rWs = extraDir('fish-pond-m5rec-');
+const m5rSched = makeSchedule();
+const m5rTools = toolsFor(m5rSched, m5rWs, 'dafeiyu', 'fish-pond');
+const m5rTricky = '第一行\n\n- 子项：内容\n# 小标题\n最后一行';
+await m5rTools.get('fish_init').execute({ name: '小灰', personality: m5rTricky, sleep_start: '01:00', sleep_end: '09:00' }, instExec);
+const m5rPersonaFile = path.join(m5rWs, 'dafeiyu', 'persona.md');
+await m5rTools.get('fish_init').execute({ name: '小灰', personality: '换过的性格', sleep_start: '01:00', sleep_end: '09:00' }, instExec);
+const m5rPersona = fs.readFileSync(m5rPersonaFile, 'utf8');
+assert.match(m5rPersona, /- 性格：换过的性格/);
+assert.ok(!m5rPersona.includes('第一行'), '整段旧值一致时应整体替换，包括中间的空行和标题');
+const m5rEdited = m5rPersona.replace('换过的性格', '手改性格');
+fs.writeFileSync(m5rPersonaFile, m5rEdited);
+const m5rOut = await m5rTools.get('fish_init').execute({ name: '小灰', personality: '又换性格', sleep_start: '01:00', sleep_end: '09:00' }, instExec);
+assert.match(m5rOut, /手改过的字段没动：性格/);
+assert.equal(fs.readFileSync(m5rPersonaFile, 'utf8'), m5rEdited, '手改过的人设不能被动');
+
+// M8：旧摘要条目带 sessionId，另一场同 ms 同用户消息不能被误配
+const m8rWs = extraDir('fish-pond-m8rec-');
+const m8rHome = path.join(m8rWs, 'home');
+const m8rCwd = path.join(m8rWs, 'ws');
+const m8rRoot = path.join(m8rWs, 'pond');
+const m8rDir = path.join(m8rHome, 'sessions', sessionsDirName(m8rCwd));
+try {
+  process.env.DSH_HOME = m8rHome;
+  const m8rMs = Date.parse('2026-12-20T10:00:00');
+  putSession(m8rDir, 'saaa', jsonl({ type: 'session' }, [mkUser('同一句话', m8rMs), mkBot('A回复', m8rMs + 500)]), 'session.v4.jsonl', Date.now() - 2000);
+  putSession(m8rDir, 'sbbb', jsonl({ type: 'session' }, [mkUser('同一句话', m8rMs), mkBot('B回复', m8rMs + 500)]), 'session.v4.jsonl', Date.now() - 1000);
+  putSession(m8rDir, 'snewest', jsonl({ type: 'session' }, [mkUser('最新的一句话', m8rMs + 300000), mkBot('最新回复', m8rMs + 300500)]), 'session.v4.jsonl', Date.now());
+  const m8rLegacy = `${Math.round(m8rMs)}|${crypto.createHash('sha1').update('同一句话').digest('hex').slice(0, 10)}`;
+  fs.mkdirSync(path.join(m8rRoot, 'memory'), { recursive: true });
+  fs.writeFileSync(path.join(m8rRoot, 'memory', 'rolling-summary.json'), JSON.stringify({
+    version: 1,
+    rounds: { [m8rLegacy]: { ms: m8rMs, u: '同一句话', a: 'A回复', sessionId: 'session-saaa' } },
+  }));
+  rollRecentChat(m8rRoot, m8rCwd, { rounds: 1, digestRounds: 10, presetId: '' });
+  const m8rDigest = JSON.parse(fs.readFileSync(path.join(m8rRoot, 'memory', 'rolling-summary.json'), 'utf8'));
+  const m8rEntries = Object.values(m8rDigest.rounds).filter((r) => r.u === '同一句话');
+  assert.ok(m8rEntries.some((r) => r.sessionId === 'session-sbbb' && r.a === 'B回复'), '另一场的回复不能被旧 legacy 条目吞掉');
+  assert.ok(m8rEntries.some((r) => r.sessionId === 'session-saaa' && r.a === 'A回复'));
+} finally {
+  process.env.DSH_HOME = savedDshHome;
+}
+
+// M13：已导完且没变化的会话直接跳过，不占 maxScan 额度
+const m13rWs = extraDir('fish-pond-m13rec-');
+const m13rHome = path.join(m13rWs, 'home');
+const m13rCwd = path.join(m13rWs, 'ws');
+const m13rRoot = path.join(m13rWs, 'pond');
+const m13rDir = path.join(m13rHome, 'sessions', sessionsDirName(m13rCwd));
+try {
+  process.env.DSH_HOME = m13rHome;
+  const m13rBase = Date.parse('2026-12-20T10:00:00');
+  putSession(m13rDir, 'ra', jsonl({ type: 'session' }, [mkUser('A消息', m13rBase), mkBot('A回', m13rBase + 500)]), 'session.v4.jsonl', m13rBase);
+  putSession(m13rDir, 'rb', jsonl({ type: 'session' }, [mkUser('B消息', m13rBase + 1000), mkBot('B回', m13rBase + 1500)]), 'session.v4.jsonl', m13rBase + 1000);
+  const m13rFirst = importSessions(m13rRoot, { workspaceCwd: m13rCwd, presetId: '', limit: 10, maxScan: 2000 });
+  assert.equal(m13rFirst.ok, true);
+  assert.match(m13rFirst.message, /捞了 2 场/);
+  putSession(m13rDir, 'rc', jsonl({ type: 'session' }, [mkUser('C消息', m13rBase + 5000), mkBot('C回', m13rBase + 5500)]), 'session.v4.jsonl', m13rBase + 5000);
+  const m13rSecond = importSessions(m13rRoot, { workspaceCwd: m13rCwd, presetId: '', limit: 10, maxScan: 1 });
+  assert.equal(m13rSecond.ok, true);
+  assert.match(m13rSecond.message, /捞了 1 场/);
+  assert.match(m13rSecond.message, /旧会话 rc/);
+  const m13rBody = fs.readFileSync(path.join(m13rRoot, 'memory', 'imported-sessions.md'), 'utf8');
+  assert.ok(m13rBody.includes('C消息') && m13rBody.includes('A消息') && m13rBody.includes('B消息'));
+} finally {
+  process.env.DSH_HOME = savedDshHome;
+}
+
+// M14：老清单没有 cursor 时按 messages/imported 条数续导，不能整场当已导
+const m14rWs = extraDir('fish-pond-m14rec-');
+const m14rHome = path.join(m14rWs, 'home');
+const m14rCwd = path.join(m14rWs, 'ws');
+const m14rRoot = path.join(m14rWs, 'pond');
+const m14rDir = path.join(m14rHome, 'sessions', sessionsDirName(m14rCwd));
+try {
+  process.env.DSH_HOME = m14rHome;
+  const m14rT = Date.parse('2026-12-19T10:00:00');
+  putSession(m14rDir, 'm14old01', jsonl({ type: 'session' }, [
+    mkUser('旧消息一', m14rT), mkBot('旧回复一', m14rT + 500),
+    mkUser('新消息二', m14rT + 1000), mkBot('新回复二', m14rT + 1500),
+    mkUser('新消息三', m14rT + 2000), mkBot('新回复三', m14rT + 2500),
+  ]), 'session.v4.jsonl', m14rT + 2500);
+  fs.mkdirSync(path.join(m14rRoot, 'memory'), { recursive: true });
+  fs.writeFileSync(path.join(m14rRoot, 'memory', 'imported-sessions.md'), '# 旧会话导入\n\n## 旧会话 m14old01 · 2026-12-19\n\n旧内容。\n');
+  const m14rWsName = sessionsDirName(m14rCwd);
+  fs.writeFileSync(path.join(m14rRoot, '.imported-sessions.json'), JSON.stringify({
+    version: 2,
+    sessions: { [`${m14rWsName}/session-m14old01`]: { imported: 1, messages: 1, mtimeMs: 0 } },
+  }));
+  const m14rRes = importSessions(m14rRoot, { workspaceCwd: m14rCwd, presetId: '', limit: 10, maxScan: 2000 });
+  assert.equal(m14rRes.ok, true);
+  assert.match(m14rRes.message, /捞了 1 场/);
+  const m14rBody = fs.readFileSync(path.join(m14rRoot, 'memory', 'imported-sessions.md'), 'utf8');
+  assert.ok(m14rBody.includes('旧回复一') && m14rBody.includes('新消息二') && m14rBody.includes('新消息三'));
+} finally {
+  process.env.DSH_HOME = savedDshHome;
+}
+
+// M15：系统消息过滤只在行首/整行结构上认，普通聊天提到这些词不算
+assert.equal(isSystemText('今天聊了 time sampled while preparing 这个词'), false);
+assert.equal(isSystemText('我还以为 browser time zone 是浏览器时区'), false);
+assert.equal(isSystemText('Time sampled while preparing turn 1, step 1: 2026-12-20T10:00:00+08:00'), true);
+assert.equal(isSystemText('[SCHEDULE REMINDER]\n【鱼塘心跳】'), true);
+
+// M17：关闭心跳且拿不到定时服务时，不能报体检都正常
+const mqPond = (wsDir, fishObj) => {
+  const r = path.join(wsDir, 'dafeiyu');
+  fs.mkdirSync(path.join(r, 'memory'), { recursive: true });
+  fs.mkdirSync(path.join(r, 'feed'), { recursive: true });
+  const base = {
+    'persona.md': '# 人设\n', 'state.json': '{}',
+    'memory/long-term.md': '# 长期\n', 'memory/details.md': '# 细节\n', 'memory/corrections.md': '# 更正\n',
+    'wake.md': '# 便条\n', 'thread.md': '# 线\n', 'half.md': '# 半\n', 'interest.md': '# 兴趣\n',
+    'feed/inbox.md': '# 投喂\n', 'brief.md': '# 此刻\n',
+  };
+  for (const [rel, text] of Object.entries(base)) fs.writeFileSync(path.join(r, rel), text);
+  fs.writeFileSync(path.join(r, 'fish.json'), JSON.stringify(fishObj));
+  return r;
+};
+const m17rWs = extraDir('fish-pond-m17rec-');
+const m17rRoot = mqPond(m17rWs, { name: '小蓝', presetId: 'fish-pond', wakeEnabled: false });
+const m17rReport = await checkPond(m17rRoot, {});
+assert.match(m17rReport, /拿不到定时服务/);
+assert.doesNotMatch(m17rReport, /体检完：都正常/);
+
+// M18：DTSTART 生效时间/合法性/presetId 缺失都要报
+const m18rWs = extraDir('fish-pond-m18rec-');
+const m18rNow = new Date('2026-12-21T03:00:00.000Z');
+const m18rFish = { name: '小蓝', sleepStart: '01:00', sleepEnd: '09:00', wakeEnabled: true, presetId: 'fish-pond', pondId: 'pond-m18', wakeTaskId: 't-m18', timeZone: 'Asia/Shanghai' };
+const m18rRuleLine = buildWakeRRule(m18rFish, { now: m18rNow }).rrule.split('\n')[1];
+const m18rSchedFor = (rrule) => ({
+  async list({ limit = 100, offset = 0 } = {}) {
+    const items = [{
+      id: 't-m18', title: '鱼塘心跳 · 小蓝', prompt: '【鱼塘心跳】\n〔鱼窝标识：pond-m18〕',
+      target: { kind: 'new', create: { cwd: m18rWs, agentPreset: 'fish-pond' } },
+      status: 'active', timing: { kind: 'rrule', rrule },
+    }];
+    return { items: items.slice(offset, offset + limit), total: items.length, shown: items.length, limit, offset };
+  },
+});
+const m18rRoot = mqPond(m18rWs, m18rFish);
+const m18rFuture = await checkPond(m18rRoot, {
+  schedule: m18rSchedFor(`DTSTART;TZID=Asia/Shanghai:20991231T010000\n${m18rRuleLine}`), workspaceCwd: m18rWs, now: m18rNow,
+});
+assert.match(m18rFuture, /生效时间还没到/);
+const m18rBad = await checkPond(m18rRoot, {
+  schedule: m18rSchedFor(`DTSTART;TZID=Asia/Shanghai:20261240T016000\n${m18rRuleLine}`), workspaceCwd: m18rWs, now: m18rNow,
+});
+assert.match(m18rBad, /DTSTART 日期时间不合法/);
+fs.writeFileSync(path.join(m18rRoot, 'fish.json'), JSON.stringify({ ...m18rFish, presetId: undefined }));
+const m18rNoPreset = await checkPond(m18rRoot, {
+  schedule: m18rSchedFor(`DTSTART;TZID=Asia/Shanghai:20261221T010000\n${m18rRuleLine}`), workspaceCwd: m18rWs, now: m18rNow,
+});
+assert.match(m18rNoPreset, /没记预设/);
+
+// M19：唯一同名旧任务但 wakeTaskId 指向别的 id 时，不认领也不动它
+const m19rWs = extraDir('fish-pond-m19rec-');
+const m19rSched = makeSchedule();
+m19rSched.tasks.push({
+  id: 'old-x', title: '鱼塘心跳 · 阿旧', prompt: '旧版心跳，无标识',
+  kind: 'rrule', rrule: 'DTSTART;TZID=Asia/Shanghai:20261221T090000\nRRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=0',
+  target: { kind: 'new', create: { cwd: m19rWs, agentPreset: 'fish-pond' } }, status: 'active',
+});
+const m19rFishDir = path.join(m19rWs, 'dafeiyu');
+fs.mkdirSync(m19rFishDir, { recursive: true });
+fs.writeFileSync(path.join(m19rFishDir, 'fish.json'), JSON.stringify({
+  name: '阿旧', userName: '主人', sleepStart: '01:00', sleepEnd: '09:00', wakeEnabled: true, presetId: 'fish-pond', wakeTaskId: 'other-id',
+}));
+const m19rTools = toolsFor(m19rSched, m19rWs, 'dafeiyu', 'fish-pond');
+const m19rOut = await m19rTools.get('fish_init').execute({ name: '阿旧', sleep_start: '01:00', sleep_end: '09:00' }, instExec);
+assert.match(m19rOut, /没登记成：.*对不上/);
+assert.deepEqual(m19rSched.tasks.map((t) => t.id), ['old-x']);
+
+// M21：清洗后只剩一个实字就不清洗（避免「网吧」变「网」）
+const m21rRoot = extraDir('fish-pond-m21rec-');
+fs.mkdirSync(path.join(m21rRoot, 'memory'), { recursive: true });
+fs.writeFileSync(path.join(m21rRoot, 'memory', 'long-term.md'), '# 长期\n\n今天去网吧了。\n');
+const m21rRes = searchMemory(m21rRoot, '网吧', { limit: 3 });
+assert.equal(m21rRes.cleanedQuery, '网吧');
+
 // 包元数据：版本与 locale Markdown 导出
 const pkgExports = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-assert.equal(pkgExports.version, '0.8.3');
+assert.equal(pkgExports.version, '0.8.4');
 assert.equal(pkgExports.exports['./locale/*.md'], './locale/*.md');
 
 // 工程约束：engines 与 locale 里不作出绝对“不联网”承诺
