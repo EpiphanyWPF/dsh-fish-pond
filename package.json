@@ -1,6 +1,6 @@
 {
   "name": "dsh-fish-pond",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "description": "DSH 养鱼插件：给一条会自己醒来的鱼一个人设、记忆、日记和每小时心跳。",
   "license": "MIT",
   "keywords": [
