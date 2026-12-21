@@ -113,6 +113,25 @@ assert.deepEqual(schedule.tasks[0].target, { kind: 'new', create: { cwd: tmp, ag
 assert.match(schedule.tasks[0].prompt, /fish_brief/);
 assert.equal(calls.created[0].actorSessionId, 'session-test');
 
+// P1: explicit user requests to remember a fact are persisted at the next brief.
+const currentSessionDir = path.join(smokeHome, 'sessions', sessionsDirName(tmp), 'session-test');
+fs.mkdirSync(currentSessionDir, { recursive: true });
+const explicitRequest = {
+  type: 'user/message',
+  time: Date.now(),
+  data: { source: { kind: 'user' }, content: [{ type: 'text', text: '请记住：我喜欢无糖豆浆。' }] },
+};
+fs.writeFileSync(path.join(currentSessionDir, 'session.v4.jsonl'), [
+  JSON.stringify({ type: 'session', id: 'session-test', agentPreset: 'fish-pond' }),
+  JSON.stringify(explicitRequest),
+].join('\n') + '\n');
+const explicitBrief = await tools.get('fish_brief').execute({}, exec);
+assert.match(explicitBrief, /已自动保存主人明确要求记住的内容：我喜欢无糖豆浆/);
+const longtermAfterExplicit = fs.readFileSync(path.join(root, 'memory', 'long-term.md'), 'utf8');
+assert.match(longtermAfterExplicit, /我喜欢无糖豆浆/);
+await tools.get('fish_brief').execute({}, exec);
+assert.equal((fs.readFileSync(path.join(root, 'memory', 'long-term.md'), 'utf8').match(/^.*我喜欢无糖豆浆.*$/gm) || []).length, 1);
+
 // 4. 再初始化（改作息）不丢日记和状态，替换旧心跳
 const journalFile = fs.readdirSync(path.join(root, 'memory', 'journal'))[0];
 fs.appendFileSync(path.join(root, 'memory', 'journal', journalFile), '\n## 2026-12-19 12:00\n今天吃了小虾。\n');
@@ -1505,6 +1524,28 @@ try {
   process.env.DSH_HOME = savedDshHome;
 }
 
+// P2: recent-chat scans report sessions left beyond the per-refresh cap.
+const scanCapBase = extraDir('fish-pond-scan-cap-');
+const scanCapHome = path.join(scanCapBase, 'home');
+const scanCapCwd = path.join(scanCapBase, 'workspace');
+try {
+  process.env.DSH_HOME = scanCapHome;
+  const scanCapDir = path.join(scanCapHome, 'sessions', sessionsDirName(scanCapCwd));
+  const sameMtime = Date.now();
+  for (const id of ['scan-cap-a', 'scan-cap-b']) {
+    putSession(scanCapDir, id, jsonl({ type: 'session' }, [
+      mkUser(`扫描上限测试 ${id}`, sameMtime - 120000),
+      mkBot('收到', sameMtime - 119000),
+    ]), 'session.v4.jsonl', sameMtime);
+  }
+  const scanCap = recentChat(path.join(scanCapBase, 'pond'), scanCapCwd, {
+    rounds: 1, digestRounds: 0, maxSessions: 1, presetId: '',
+  });
+  assert.ok(scanCap.warnings.some((warning) => /还有 1 场未检查/.test(warning)));
+} finally {
+  process.env.DSH_HOME = savedDshHome;
+}
+
 // M10：滚动摘要额外扫描到的截断会话也要汇总告警；普通 JSONL 尾巴坏了也要报
 const m10wWs = extraDir('fish-pond-m10w-');
 const m10wHome = path.join(m10wWs, 'home');
@@ -1974,6 +2015,13 @@ assert.equal(searchMemory(stRoot, '独角兽', { limit: 5 }).total, 0);
 assert.equal(searchMemory(stRoot, 'fish-import', { limit: 5 }).total, 0);
 write(stRoot, 'memory/temp-state.json', JSON.stringify({ expiresAt: Date.now() + 60000 }));
 assert.equal(searchMemory(stRoot, '独角兽', { limit: 5 }).total, 1);
+// P1 mitigation: conservative synonym expansion should find common paraphrases.
+write(stRoot, 'memory/topics/shopping.md', '# 购物记录\n\n主人买了一只蓝色水杯，打算每天带去上班。\n');
+const synonymSearch = searchMemory(stRoot, '下单', { limit: 5 });
+assert.ok(synonymSearch.hits.some((hit) => hit.rel === 'memory/topics/shopping.md'));
+write(stRoot, 'memory/topics/shopping.md', '# 购物记录\n\n主人购买了一只蓝色水杯，打算每天带去上班。\n');
+const refreshedSearch = searchMemory(stRoot, '下单', { limit: 5 });
+assert.ok(refreshedSearch.hits.some((hit) => hit.snippet.includes('购买')));
 // L1/L9/M17：null JSON 报坏，过期临时状态不算异常，拿不到定时服务不报“都正常”
 const chkRoot = extraDir('fish-pond-check-null-');
 write(chkRoot, 'fish.json', 'null');
@@ -2962,9 +3010,28 @@ assert.match(h5drRes.message, /行读不懂/);
 assert.match(fs.readFileSync(path.join(h5drRoot, 'memory', 'imported-sessions.md'), 'utf8'), /旧正文不能丢/);
 process.env.DSH_HOME = h5drOldHome;
 
+// P2: explicitly report long messages clipped by the import character limit.
+const clipWs = extraDir('fish-pond-import-clip-');
+const clipHome = path.join(clipWs, 'home');
+const clipCwd = path.join(clipWs, 'workspace');
+const clipRoot = path.join(clipWs, 'pond');
+const clipDir = path.join(clipHome, 'sessions', sessionsDirName(clipCwd));
+putSession(clipDir, 'long-message', jsonl({ type: 'session' }, [
+  mkUser(`long ${'x'.repeat(180)}`, Date.now() - 2000),
+  mkBot('已记下', Date.now() - 1000),
+]), 'session.v4.jsonl', Date.now());
+const clippedImport = importSessions(clipRoot, {
+  dshHome: clipHome,
+  workspaceCwd: clipCwd,
+  presetId: '',
+  maxMessageChars: 100,
+});
+assert.equal(clippedImport.ok, true);
+assert.match(clippedImport.message, /长消息按每条 100 字截断/);
+
 // 包元数据：版本与 locale Markdown 导出
 const pkgExports = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-assert.equal(pkgExports.version, '0.8.9');
+assert.equal(pkgExports.version, '0.9.0');
 assert.equal(pkgExports.exports['./locale/*.md'], './locale/*.md');
 
 // 工程约束：engines 与 locale 里不作出绝对“不联网”承诺
