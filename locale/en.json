@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Fish Pond",
+    "description": "A companion fish for DSH that wakes up on its own: persona, diary, long-term memory, and an hourly heartbeat.",
+    "detail": "locale/detail.en.md"
+  }
+}

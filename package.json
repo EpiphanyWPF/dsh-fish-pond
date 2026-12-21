@@ -1,0 +1,47 @@
+{
+  "name": "dsh-fish-pond",
+  "version": "0.6.0",
+  "description": "DSH 养鱼插件：给一条会自己醒来的鱼一个人设、记忆、日记和每小时心跳。",
+  "license": "MIT",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "ai-companion",
+    "memory",
+    "fish-pond"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EpiphanyWPF/dsh-fish-pond.git"
+  },
+  "homepage": "https://github.com/EpiphanyWPF/dsh-fish-pond#readme",
+  "type": "module",
+  "main": "./index.js",
+  "engines": {
+    "node": ">=22.15.0 <23.0.0 || >=23.8.0"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./assets/icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "locale",
+    "assets",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "icon": "./assets/icon.svg",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node test/smoke.mjs"
+  }
+}
