@@ -1336,6 +1336,12 @@ try {
   assert.equal(m9Chat.rounds[0].assistant, '第1答：在的');
   assert.equal(m9Chat.rounds[44].user, '第45问：鱼在吗');
   assert.equal(m9Chat.rounds[44].assistant, '第45答：在的');
+  // M9：跨 40 帧一批的批次边界也不能把中文 UTF-8 字符解坏
+  for (let i = 0; i < 45; i++) {
+    assert.equal(m9Chat.rounds[i].user, `第${i + 1}问：鱼在吗`);
+    assert.equal(m9Chat.rounds[i].assistant, `第${i + 1}答：在的`);
+  }
+  assert.doesNotMatch(JSON.stringify(m9Chat.rounds), /\uFFFD/);
 
   const m9bLines = jsonl({ type: 'session' }, [
     mkUser('[SCHEDULE REMINDER]\n【鱼塘心跳】', m9Base + 100000, 'schedule'),
@@ -1420,6 +1426,107 @@ try {
   const m10bU = Object.values(m10bDigest.rounds).map((r) => r.u);
   assert.equal(m10bU.length, 685);
   assert.ok(m10bU.includes('B第685轮的话'));
+} finally {
+  process.env.DSH_HOME = savedDshHome;
+}
+
+// M6：全局摘要游标晚于旧会话时，旧会话里没进摘要的更早对话也要补上（不能按游标提前停）
+const m6Ws = extraDir('fish-pond-m6-');
+const m6Home = path.join(m6Ws, 'home');
+try {
+  process.env.DSH_HOME = m6Home;
+  const m6Cwd = path.join(m6Ws, 'ws');
+  const m6Dir = path.join(m6Home, 'sessions', sessionsDirName(m6Cwd));
+  const m6Root = path.join(m6Ws, 'pond');
+  const m6SeedBase = Date.parse('2026-12-10T00:00:00');
+  const m6BigBase = Date.parse('2026-10-01T00:00:00');
+  const m6SeedRows = [];
+  for (let i = 0; i < 30; i++) {
+    m6SeedRows.push(mkUser(`种子第${i + 1}轮的话`, m6SeedBase + i * 60000), mkBot(`种子第${i + 1}轮的回`, m6SeedBase + i * 60000 + 1000));
+  }
+  putSession(m6Dir, 'seed', jsonl({ type: 'session' }, m6SeedRows), 'session.v4.jsonl', m6SeedBase + 30 * 60000);
+  rollRecentChat(m6Root, m6Cwd, { presetId: '' });
+  const m6BigRows = [];
+  for (let i = 0; i < 600; i++) {
+    m6BigRows.push(mkUser(`老会话第${i + 1}轮的话`, m6BigBase + i * 60000), mkBot(`老会话第${i + 1}轮的回`, m6BigBase + i * 60000 + 1000));
+  }
+  putSession(m6Dir, 'big', jsonl({ type: 'session' }, m6BigRows), 'session.v4.jsonl', m6BigBase + 600 * 60000);
+  const m6First = rollRecentChat(m6Root, m6Cwd, { presetId: '' });
+  assert.match(m6First.message, /这次新增 500 轮/);
+  assert.match(m6First.message, /还有 100 轮更早的对话排在后面，下次继续补/);
+  const m6Second = rollRecentChat(m6Root, m6Cwd, { presetId: '' });
+  assert.match(m6Second.message, /这次新增 100 轮/);
+  const m6Digest = JSON.parse(fs.readFileSync(path.join(m6Root, 'memory', 'rolling-summary.json'), 'utf8'));
+  const m6U = Object.values(m6Digest.rounds).map((r) => r.u);
+  assert.equal(m6U.length, 615);
+  assert.ok(m6U.includes('老会话第1轮的话'), '游标之后的旧会话更早轮次也要补上');
+  assert.ok(m6U.includes('老会话第600轮的话'));
+  assert.ok(m6U.includes('种子第1轮的话'));
+} finally {
+  process.env.DSH_HOME = savedDshHome;
+}
+
+// M7：会话多时按 id 轮转扫描并记住游标，较老的会话下次接着补
+const m7Ws = extraDir('fish-pond-m7-');
+const m7Home = path.join(m7Ws, 'home');
+try {
+  process.env.DSH_HOME = m7Home;
+  const m7Cwd = path.join(m7Ws, 'ws');
+  const m7Dir = path.join(m7Home, 'sessions', sessionsDirName(m7Cwd));
+  const m7Root = path.join(m7Ws, 'pond');
+  const m7Base = Date.parse('2026-11-15T00:00:00');
+  for (let i = 0; i < 5; i++) {
+    const rows = [];
+    for (let j = 0; j < 25; j++) {
+      rows.push(mkUser(`池${i}第${j + 1}轮的话`, m7Base + i * 3600000 + j * 60000), mkBot(`池${i}第${j + 1}轮的回`, m7Base + i * 3600000 + j * 60000 + 1000));
+    }
+    putSession(m7Dir, `m7-${i}`, jsonl({ type: 'session' }, rows), 'session.v4.jsonl', m7Base + (i + 1) * 3600000);
+  }
+  const m7First = rollRecentChat(m7Root, m7Cwd, { presetId: '', maxSessions: 2 });
+  assert.match(m7First.message, /还有 3 场较老的会话排在后面，下次继续扫/);
+  assert.ok(m7First.warnings.some((w) => /还有 3 场较老的会话这次没扫到/.test(w)));
+  rollRecentChat(m7Root, m7Cwd, { presetId: '', maxSessions: 2 });
+  rollRecentChat(m7Root, m7Cwd, { presetId: '', maxSessions: 2 });
+  const m7Digest = JSON.parse(fs.readFileSync(path.join(m7Root, 'memory', 'rolling-summary.json'), 'utf8'));
+  const m7U = Object.values(m7Digest.rounds).map((r) => r.u).filter((u) => /池\d第\d+轮的话/.test(u));
+  assert.equal(m7U.length, 110);
+  assert.ok(m7U.includes('池0第1轮的话'), '轮转之后最早那场的会话也要补到');
+  assert.ok(m7U.includes('池2第1轮的话'));
+  assert.ok(m7Digest.backfill && typeof m7Digest.backfill.sessionCursor === 'string');
+} finally {
+  process.env.DSH_HOME = savedDshHome;
+}
+
+// M10：滚动摘要额外扫描到的截断会话也要汇总告警；普通 JSONL 尾巴坏了也要报
+const m10wWs = extraDir('fish-pond-m10w-');
+const m10wHome = path.join(m10wWs, 'home');
+try {
+  process.env.DSH_HOME = m10wHome;
+  const m10wCwd = path.join(m10wWs, 'ws');
+  const m10wDir = path.join(m10wHome, 'sessions', sessionsDirName(m10wCwd));
+  const m10wRoot = path.join(m10wWs, 'pond');
+  const m10wBase = Date.parse('2026-12-18T08:00:00');
+  const m10wLines = [];
+  for (let i = 0; i < 3; i++) {
+    m10wLines.push(JSON.stringify(mkUser(`截断问${i + 1}`, m10wBase + i * 60000)), JSON.stringify(mkBot(`截断答${i + 1}`, m10wBase + i * 60000 + 1000)));
+  }
+  const m10wFrames = m10wLines.map((l) => zstdCompressSync(Buffer.from(l + '\n')));
+  putSession(m10wDir, 'trunc', Buffer.concat([...m10wFrames, Buffer.from('garbage-zstd-tail')]), 'session.v4.jsonl.zstd', Date.now());
+  const m10wChat = recentChat(m10wRoot, m10wCwd, { presetId: '' });
+  assert.match(m10wChat.warning, /有 1 场会话记录末尾不完整（可能被截断）/);
+  const m10wRoll = rollRecentChat(m10wRoot, m10wCwd, { presetId: '' });
+  assert.ok(m10wRoll.warnings.some((w) => /更早的对话里有 1 场会话记录末尾不完整/.test(w)));
+
+  const m10wPlainWs = path.join(m10wWs, 'plain');
+  const m10wPlainHome = path.join(m10wPlainWs, 'home');
+  const m10wPlainCwd = path.join(m10wPlainWs, 'ws');
+  const m10wPlainDir = path.join(m10wPlainHome, 'sessions', sessionsDirName(m10wPlainCwd));
+  process.env.DSH_HOME = m10wPlainHome;
+  putSession(m10wPlainDir, 'broken-jsonl', jsonl({ type: 'session' }, [
+    mkUser('尾巴问题问1', m10wBase + 10000), mkBot('尾巴问题答1', m10wBase + 11000),
+  ]) + '{"type":"message","role":"user","content":[{"type":"text","text":"半截', 'session.v4.jsonl', Date.now());
+  const m10wPlainChat = recentChat(path.join(m10wPlainWs, 'pond'), m10wPlainCwd, { presetId: '' });
+  assert.match(m10wPlainChat.warning, /有 1 场会话记录末尾不完整（可能被截断）/);
 } finally {
   process.env.DSH_HOME = savedDshHome;
 }
@@ -2073,7 +2180,7 @@ assert.deepEqual(h3wSched.tasks.map((t) => t.id), ['old-own'], '核对失败后�
 
 // 包元数据：版本与 locale Markdown 导出
 const pkgExports = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-assert.equal(pkgExports.version, '0.8.2');
+assert.equal(pkgExports.version, '0.8.3');
 assert.equal(pkgExports.exports['./locale/*.md'], './locale/*.md');
 
 // 工程约束：engines 与 locale 里不作出绝对“不联网”承诺
