@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { apply } from '../index.js';
 import zlib, { zstdCompressSync } from 'node:zlib';
-import { buildWakeRRule, syncWakeSchedule, wakeHoursFor } from '../lib/init.js';
+import crypto from 'node:crypto';
+import { buildWakeRRule, isPondWakeTask, syncWakeSchedule, wakeHoursFor } from '../lib/init.js';
 import { buildBrief } from '../lib/brief.js';
 import { commitRecords } from '../lib/commit.js';
 import { searchMemory } from '../lib/search.js';
@@ -1150,6 +1151,25 @@ m24Fish.wakeTaskId = '';
 fs.writeFileSync(m24FishFile, `${JSON.stringify(m24Fish, null, 2)}\n`);
 assert.match(await m24Tools.get('fish_check').execute({}, instExec), /没记准心跳任务 id/);
 
+// M17：心跳任务缺状态/预设/规则、时区不同都要报出来，不能当成没事
+m24Fish.wakeTaskId = m24Task.id;
+m24Fish.timeZone = 'Asia/Shanghai';
+fs.writeFileSync(m24FishFile, `${JSON.stringify(m24Fish, null, 2)}\n`);
+const m24Preset = m24Task.target.create.agentPreset;
+const m24Rule = m24Task.rrule;
+m24Task.status = undefined;
+assert.match(await m24Tools.get('fish_check').execute({}, instExec), /缺少状态字段/);
+m24Task.status = m24Original.status;
+m24Task.target.create.agentPreset = '';
+assert.match(await m24Tools.get('fish_check').execute({}, instExec), /缺少预设字段/);
+m24Task.target.create.agentPreset = m24Preset;
+m24Task.rrule = '';
+assert.match(await m24Tools.get('fish_check').execute({}, instExec), /缺少作息规则/);
+m24Task.rrule = m24Rule.replace(/TZID=[^:]+/, 'TZID=UTC');
+assert.notEqual(m24Task.rrule, m24Rule);
+assert.match(await m24Tools.get('fish_check').execute({}, instExec), /时区对不上/);
+m24Task.rrule = m24Rule;
+
 const m24Empty = extraDir('fish-pond-m24b-');
 const persistFail = await syncWakeSchedule(makeSchedule(), {
   workspaceCwd: m24Empty,
@@ -1482,6 +1502,8 @@ fs.appendFileSync(impFile, `\n${[
 const imp2 = importSessions(impRoot, { dshHome: impHome, workspaceCwd: impCwd, presetId: '' });
 assert.match(imp2.message, /捞了 1 场/);
 impText = fs.readFileSync(impBody, 'utf8');
+// M11：当时被 since 跳过的早期消息没有记成已导入，取消 since 后应当补回，且只补一次。
+assert.equal((impText.match(/第一句真话/g) || []).length, 1);
 assert.equal((impText.match(/第二句真话/g) || []).length, 1);
 assert.equal((impText.match(/第四句真话/g) || []).length, 1);
 assert.match(impText, /（续）/);
@@ -1524,11 +1546,39 @@ putSession(impDir, 'imp-v3zstd', zstdCompressSync(Buffer.from(jsonl(
 ))), 'session.v3.jsonl.zstd', Date.now());
 putSession(impDir, 'imp-badzstd', Buffer.from('这不是 zstd 数据'), 'session.v4.jsonl.zstd', Date.now());
 const imp5 = importSessions(impRoot, { dshHome: impHome, workspaceCwd: impCwd, presetId: '' });
-assert.match(imp5.message, /捞了 2 场/);
+assert.match(imp5.message, /捞了 3 场/);
 assert.match(imp5.message, /读不出来/);
 impText = fs.readFileSync(impBody, 'utf8');
 assert.match(impText, /明文格式的橙子/);
 assert.match(impText, /旧格式里的蓝莓/);
+assert.equal((impText.match(/第一句真话/g) || []).length, 1);
+
+// M11：按 since 跳过的行不算进度；乱序的早消息不被混入；since 提前后补齐且不重复
+const impM11Dir = putSession(impDir, 'imp-m11', '', 'session.v4.jsonl', Date.now());
+fs.writeFileSync(path.join(impM11Dir, 'session.v4.jsonl'), jsonl({ type: 'session' }, [
+  mkUser('M11 下午的苹果', impT('2026-12-18T15:00:00')),
+  mkBot('M11 苹果答', impT('2026-12-18T15:01:00')),
+  mkUser('M11 乱序的香蕉', impT('2026-12-14T08:00:00')),
+  mkBot('M11 香蕉答', impT('2026-12-14T08:01:00')),
+  mkUser('M11 后来的橘子', impT('2026-12-19T09:00:00')),
+  mkBot('M11 橘子答', impT('2026-12-19T09:01:00')),
+  mkUser('M11 乱序的葡萄', impT('2026-12-15T09:00:00')),
+  mkBot('M11 葡萄答', impT('2026-12-15T09:01:00')),
+]));
+const impM11a = importSessions(impRoot, { dshHome: impHome, workspaceCwd: impCwd, presetId: '', since: '2026-12-16' });
+assert.match(impM11a.message, /捞了 1 场/);
+assert.match(impM11a.message, /4 条/);
+impText = fs.readFileSync(impBody, 'utf8');
+assert.match(impText, /M11 下午的苹果/);
+assert.match(impText, /M11 后来的橘子/);
+assert.doesNotMatch(impText, /M11 乱序的香蕉|M11 乱序的葡萄/);
+const impM11b = importSessions(impRoot, { dshHome: impHome, workspaceCwd: impCwd, presetId: '', since: '2026-12-13' });
+assert.match(impM11b.message, /捞了 1 场/);
+assert.match(impM11b.message, /4 条/);
+impText = fs.readFileSync(impBody, 'utf8');
+for (const w of ['M11 下午的苹果', 'M11 后来的橘子', 'M11 乱序的香蕉', 'M11 乱序的葡萄']) {
+  assert.equal((impText.match(new RegExp(w, 'g')) || []).length, 1, `${w} 应恰好出现一次`);
+}
 
 // M16：读不到会话时 brief 标明旧内容；小预算不超限；体检按 meta 预算；搜索健康不依赖「我」
 const m16Ws = extraDir('fish-pond-m16-');
@@ -1691,6 +1741,25 @@ const h3rForcedText = fs.readFileSync(h3rBody, 'utf8');
 assert.doesNotMatch(h3rForcedText, /旧残留内容不要留/);
 assert.match(h3rForcedText, /批量会话第1句/);
 assert.match(h3rForcedText, /批量会话第23句/);
+// H1：force 替换前留备份；有读不出来的会话 / 扫描不完整时拒绝重导，旧正文和清单原样不动
+const h3rBackups = fs.readdirSync(path.join(h3rRoot, 'memory')).filter((n) => n.startsWith('imported-sessions.force-bak-'));
+assert.ok(h3rBackups.length >= 1, 'force 替换旧正文前要留备份');
+assert.match(fs.readFileSync(path.join(h3rRoot, 'memory', h3rBackups[0]), 'utf8'), /旧残留内容不要留/);
+const h3rManifest = path.join(h3rRoot, '.imported-sessions.json');
+const h3rBodyBefore = fs.readFileSync(h3rBody, 'utf8');
+const h3rManifestBefore = fs.readFileSync(h3rManifest, 'utf8');
+const h3rBadDir = path.join(h3rDir, 'session-h3-bad');
+fs.mkdirSync(h3rBadDir, { recursive: true });
+fs.writeFileSync(path.join(h3rBadDir, 'session.v4.jsonl.zstd'), Buffer.from('not-a-zstd-frame'));
+const h3rBad = importSessions(h3rRoot, { dshHome: h3rHome, workspaceCwd: h3rCwd, presetId: 'fish-pond', force: true });
+assert.equal(h3rBad.ok, false, '有会话读不出来时 force 不能替换旧记录');
+assert.match(h3rBad.message, /这次没重导成/);
+assert.match(h3rBad.message, /读不出来/);
+assert.equal(fs.readFileSync(h3rBody, 'utf8'), h3rBodyBefore, '拒绝重导时旧正文不能被改');
+assert.equal(fs.readFileSync(h3rManifest, 'utf8'), h3rManifestBefore, '拒绝重导时旧清单不能被改');
+const h3rScan = importSessions(h3rRoot, { dshHome: h3rHome, workspaceCwd: h3rCwd, presetId: 'fish-pond', force: true, maxScan: 1 });
+assert.equal(h3rScan.ok, false, '扫描不完整时 force 也要保护旧记录');
+assert.match(h3rScan.message, /没扫到/);
 // H4：同工作区同预设、不同 dataDir 的两条鱼不共享会话；无预设默认不收；配置坏了也不取消过滤
 const h4rBase = extraDir('fish-pond-h4-scope-');
 const h4rHome = path.join(h4rBase, 'home');
@@ -1808,9 +1877,203 @@ assert.doesNotMatch(chkNoSched, /体检完：都正常/);
 assert.equal(scanText('成年人也可以看 AV 接口文档').blocked, false);
 assert.equal(scanText('xxx 视频').blocked, true);
 
+// M17：有定时服务但 fish.json 坏了，必须明说核对不了，不能报“都正常”
+const chkBadFish = extraDir('fish-pond-check-badfish-');
+for (const rel of ['persona.md', 'memory/long-term.md', 'memory/details.md', 'memory/corrections.md', 'wake.md', 'thread.md', 'half.md', 'interest.md', 'feed/inbox.md', 'brief.md', 'state.json', 'memory/imported-sessions.md']) {
+  write(chkBadFish, rel, rel.endsWith('.json') ? '{}' : '# ok\n');
+}
+write(chkBadFish, 'fish.json', '{坏掉的');
+const chkBadFishOut = await checkPond(chkBadFish, {
+  schedule: { async list() { return { items: [], total: 0 }; } },
+  workspaceCwd: chkBadFish,
+});
+assert.match(chkBadFishOut, /\[--\] fish\.json 读不出来/);
+assert.doesNotMatch(chkBadFishOut, /体检完：都正常/);
+
+// M13：会话尾帧截断时，读聊天轮与导入都要带出提示，不静默只读前半截
+const m13Base = extraDir('fish-pond-m13trunc-');
+const m13Home = path.join(m13Base, 'home');
+const m13Cwd = path.join(m13Base, 'ws');
+const m13Root = path.join(m13Base, 'pond');
+const m13Dir = path.join(m13Home, 'sessions', sessionsDirName(m13Cwd));
+try {
+  process.env.DSH_HOME = m13Home;
+  write(m13Root, 'fish.json', JSON.stringify({ name: '阿截', presetId: 'fish-pond', pondId: 'pond-m13' }));
+  const m13Frame = zstdCompressSync(Buffer.from(jsonl({ type: 'session', agentPreset: 'fish-pond' }, [
+    mkUser('截断会话里的海鸥', Date.now() - 60000),
+    mkBot('看到海鸥了', Date.now() - 59000),
+  ])));
+  const m13Sess = path.join(m13Dir, 'session-m13trunc');
+  fs.mkdirSync(m13Sess, { recursive: true });
+  fs.writeFileSync(path.join(m13Sess, 'session.v4.jsonl.zstd'), Buffer.concat([m13Frame, Buffer.from('garbage-tail')]));
+  const m13Chat = recentChat(m13Root, m13Cwd, { rounds: 5, digestRounds: 0 });
+  assert.ok(m13Chat.rounds.some((r) => r.user.includes('截断会话里的海鸥')));
+  assert.match(m13Chat.warning, /有 1 场会话记录末尾不完整/);
+
+  const m13ImpRoot = path.join(m13Base, 'impPond');
+  const m13Frame2 = zstdCompressSync(Buffer.from(jsonl({ type: 'session' }, [
+    mkUser('截断导入的松鼠', Date.now() - 30000),
+    mkBot('看到松鼠了', Date.now() - 29000),
+  ])));
+  const m13ImpSess = path.join(m13Dir, 'session-m13imp');
+  fs.mkdirSync(m13ImpSess, { recursive: true });
+  fs.writeFileSync(path.join(m13ImpSess, 'session.v4.jsonl.zstd'), Buffer.concat([m13Frame2, Buffer.from('garbage-tail')]));
+  const m13Imp = importSessions(m13ImpRoot, { dshHome: m13Home, workspaceCwd: m13Cwd, presetId: '' });
+  assert.match(m13Imp.message, /末尾不完整/);
+} finally {
+  process.env.DSH_HOME = savedDshHome;
+}
+
+// M8：摘要里的空占位（上次没回完）后补的回复要补进摘要
+const m8pWs = extraDir('fish-pond-m8p-');
+const m8pHome = path.join(m8pWs, 'home');
+const m8pCwd = path.join(m8pWs, 'ws');
+const m8pRoot = path.join(m8pWs, 'pond');
+const m8pDir = path.join(m8pHome, 'sessions', sessionsDirName(m8pCwd));
+try {
+  process.env.DSH_HOME = m8pHome;
+  putSession(m8pDir, 'm8p', jsonl({ type: 'session' }, mkRounds(20, 'P')), 'session.v4.jsonl', Date.now());
+  const pMs = (i) => m10Base + i * 60000;
+  const pId = (user, ms) => `${Math.round(ms)}|${crypto.createHash('sha1').update(String(user)).digest('hex').slice(0, 10)}`;
+  const digestSeed = { version: 1, rounds: {} };
+  for (let i = 0; i < 10; i++) {
+    const u = `P第${i + 1}轮的话`;
+    digestSeed.rounds[pId(u, pMs(i))] = { ms: pMs(i), u, a: i === 2 ? '' : `P第${i + 1}轮的回`, sessionId: '' };
+  }
+  write(m8pRoot, 'memory/rolling-summary.json', JSON.stringify(digestSeed));
+  const m8pRoll = rollRecentChat(m8pRoot, m8pCwd, { presetId: '' });
+  assert.match(m8pRoll.message, /补全 1 轮/);
+  const m8pDigest = JSON.parse(fs.readFileSync(path.join(m8pRoot, 'memory', 'rolling-summary.json'), 'utf8'));
+  const m8pEntry = Object.values(m8pDigest.rounds).find((r) => r.u === 'P第3轮的话');
+  assert.equal(m8pEntry.a, 'P第3轮的回');
+  const m8pMd = fs.readFileSync(path.join(m8pRoot, 'memory', 'rolling-summary.md'), 'utf8');
+  assert.match(m8pMd, /P第3轮的话.*P第3轮的回/);
+} finally {
+  process.env.DSH_HOME = savedDshHome;
+}
+
+// M16：旧鱼窝（没有 pondId）认领同名旧心跳——多条分不清时都不动，唯一时才认领
+const m16LegacyWs = extraDir('fish-pond-m16legacy-');
+const m16LegacySched = makeSchedule();
+for (const id of ['old-1', 'old-2']) {
+  m16LegacySched.tasks.push({
+    id,
+    title: '鱼塘心跳 · 阿旧',
+    prompt: '旧版心跳提示，没有鱼窝标识',
+    kind: 'rrule',
+    rrule: 'DTSTART;TZID=Asia/Shanghai:20261221T093000\nRRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=30',
+    target: { kind: 'new', create: { cwd: m16LegacyWs, agentPreset: 'fish-pond' } },
+    status: 'active',
+    scheduledAt: '2026-12-21T01:30:00.000Z',
+  });
+}
+const m16LegacyTools = toolsFor(m16LegacySched, m16LegacyWs, 'dafeiyu', 'fish-pond');
+write(path.join(m16LegacyWs, 'dafeiyu'), 'fish.json', JSON.stringify({ name: '阿旧', sleepStart: '01:00', sleepEnd: '09:00', wakeEnabled: true, presetId: 'fish-pond' }));
+const m16LegacyOut = await m16LegacyTools.get('fish_init').execute({ name: '阿旧', user_name: '阿明', sleep_start: '01:00', sleep_end: '09:00', wake_enabled: true }, instExec);
+assert.match(m16LegacyOut, /没登记成：发现 2 条同名的旧心跳任务/);
+assert.equal(m16LegacySched.tasks.length, 2);
+assert.deepEqual(m16LegacySched.tasks.map((t) => t.id).sort(), ['old-1', 'old-2']);
+// H2：迁移失败后新 pondId 已落盘，再次 fish_init 仍要记得认领旧心跳，不能绕过歧义新建
+assert.equal(readFish(path.join(m16LegacyWs, 'dafeiyu')).legacyWakeName, '阿旧');
+const m16LegacyRetry = await m16LegacyTools.get('fish_init').execute({ name: '阿旧', user_name: '阿明', sleep_start: '01:00', sleep_end: '09:00', wake_enabled: true }, instExec);
+assert.match(m16LegacyRetry, /没登记成：发现 2 条同名的旧心跳任务/);
+assert.equal(m16LegacySched.tasks.length, 2, '迁移重试不能绕过歧义新建心跳');
+// 用户删掉多余一条后再试：认领剩下的旧任务并换成带新 pondId 的心跳
+m16LegacySched.tasks = m16LegacySched.tasks.filter((t) => t.id !== 'old-1');
+const m16LegacyDone = await m16LegacyTools.get('fish_init').execute({ name: '阿旧', user_name: '阿明', sleep_start: '01:00', sleep_end: '09:00', wake_enabled: true }, instExec);
+assert.match(m16LegacyDone, /已登记：每天/);
+assert.equal(m16LegacySched.tasks.length, 1);
+assert.notEqual(m16LegacySched.tasks[0].id, 'old-2');
+assert.equal(readFish(path.join(m16LegacyWs, 'dafeiyu')).legacyWakeName, undefined);
+
+// H2：关闭心跳时若有分不清的无标识旧任务，不能报关闭成功
+const m16CloseWs = extraDir('fish-pond-m16close-');
+const m16CloseSched = makeSchedule();
+for (const id of ['old-a', 'old-b']) {
+  m16CloseSched.tasks.push({
+    id,
+    title: '鱼塘心跳 · 阿关',
+    prompt: '旧版心跳提示，没有鱼窝标识',
+    kind: 'rrule',
+    rrule: 'DTSTART;TZID=Asia/Shanghai:20261221T093000\nRRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=30',
+    target: { kind: 'new', create: { cwd: m16CloseWs, agentPreset: 'fish-pond' } },
+    status: 'active',
+    scheduledAt: '2026-12-21T01:30:00.000Z',
+  });
+}
+const m16CloseTools = toolsFor(m16CloseSched, m16CloseWs, 'dafeiyu', 'fish-pond');
+write(path.join(m16CloseWs, 'dafeiyu'), 'fish.json', JSON.stringify({ name: '阿关', sleepStart: '01:00', sleepEnd: '09:00', wakeEnabled: true, presetId: 'fish-pond' }));
+const m16CloseOut = await m16CloseTools.get('fish_init').execute({ name: '阿关', user_name: '阿明', sleep_start: '01:00', sleep_end: '09:00', wake_enabled: false }, instExec);
+assert.match(m16CloseOut, /没登记成：想关心跳，但发现 2 条同名的旧心跳任务/);
+assert.equal(m16CloseSched.tasks.length, 2, '分不清的旧任务不能报关闭成功');
+m16CloseSched.tasks = [];
+const m16CloseDone = await m16CloseTools.get('fish_init').execute({ name: '阿关', user_name: '阿明', sleep_start: '01:00', sleep_end: '09:00', wake_enabled: false }, instExec);
+assert.match(m16CloseDone, /已关闭/);
+assert.equal(readFish(path.join(m16CloseWs, 'dafeiyu')).legacyWakeName, undefined);
+assert.equal(readFish(path.join(m16CloseWs, 'dafeiyu')).wakeEnabled, false);
+
+const m16AdoptWs = extraDir('fish-pond-m16adopt-');
+const m16AdoptSched = makeSchedule();
+m16AdoptSched.tasks.push({
+  id: 'old-u',
+  title: '鱼塘心跳 · 阿旧',
+  prompt: '旧版心跳提示，没有鱼窝标识',
+  kind: 'rrule',
+  rrule: 'DTSTART;TZID=Asia/Shanghai:20261221T093000\nRRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=30',
+  target: { kind: 'new', create: { cwd: m16AdoptWs, agentPreset: 'fish-pond' } },
+  status: 'active',
+  scheduledAt: '2026-12-21T01:30:00.000Z',
+});
+const m16AdoptTools = toolsFor(m16AdoptSched, m16AdoptWs, 'dafeiyu', 'fish-pond');
+write(path.join(m16AdoptWs, 'dafeiyu'), 'fish.json', JSON.stringify({ name: '阿旧', sleepStart: '01:00', sleepEnd: '09:00', wakeEnabled: true, presetId: 'fish-pond' }));
+const m16AdoptOut = await m16AdoptTools.get('fish_init').execute({ name: '阿旧', user_name: '阿明', sleep_start: '01:00', sleep_end: '09:00', wake_enabled: true }, instExec);
+assert.match(m16AdoptOut, /已登记：每天/);
+assert.equal(m16AdoptSched.tasks.length, 1);
+assert.notEqual(m16AdoptSched.tasks[0].id, 'old-u');
+assert.ok(m16AdoptSched.tasks[0].prompt.includes(`〔鱼窝标识：${readFish(path.join(m16AdoptWs, 'dafeiyu')).pondId}〕`));
+
+// M16：id 命中也不能跨工作区或认成别的鱼
+const m16OwnCwd = extraDir('fish-pond-m16own-');
+const mkOwnTask = (cwd, marker) => ({
+  id: 't-x', title: '鱼塘心跳 · 小鱼', prompt: `【鱼塘心跳】\n〔鱼窝标识：${marker}〕`,
+  target: { kind: 'new', create: { cwd, agentPreset: 'fish-pond' } },
+});
+assert.equal(isPondWakeTask(mkOwnTask(m16OwnCwd, 'pond-1'), { wakeTaskId: 't-x', pondId: 'pond-1', workspaceCwd: m16OwnCwd }), true);
+assert.equal(isPondWakeTask(mkOwnTask(m16OwnCwd, 'pond-2'), { wakeTaskId: 't-x', pondId: 'pond-1', workspaceCwd: m16OwnCwd }), false);
+assert.equal(isPondWakeTask(mkOwnTask(`${m16OwnCwd}-other`, 'pond-1'), { wakeTaskId: 't-x', pondId: 'pond-1', workspaceCwd: m16OwnCwd }), false);
+
+// H3：新心跳核对不通过时，旧心跳不能被提前删掉
+const h3wRoot = extraDir('fish-pond-h3wake-');
+const h3wSched = makeSchedule();
+h3wSched.tasks.push({
+  id: 'old-own',
+  title: '鱼塘心跳 · 小蓝',
+  prompt: '【鱼塘心跳】\n〔鱼窝标识：pond-keep〕旧心跳',
+  kind: 'rrule',
+  rrule: 'DTSTART;TZID=Asia/Shanghai:20261221T093000\nRRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=30',
+  target: { kind: 'new', create: { cwd: tmp, agentPreset: 'fish-pond' } },
+  status: 'active',
+  scheduledAt: '2026-12-21T01:30:00.000Z',
+});
+const h3wCreate = h3wSched.create.bind(h3wSched);
+h3wSched.create = async function (request) {
+  const t = await h3wCreate(request);
+  t.target = { kind: 'new', create: { cwd: `${tmp}-wrong`, agentPreset: 'fish-pond' } };
+  return t;
+};
+const h3wRes = await syncWakeSchedule(h3wSched, {
+  workspaceCwd: tmp,
+  root: h3wRoot,
+  fish: { name: '小蓝', sleepStart: '01:00', sleepEnd: '09:00', wakeEnabled: true, presetId: 'fish-pond', pondId: 'pond-keep', wakeTaskId: 'old-own' },
+  actorSessionId: 'session-h3w',
+});
+assert.equal(h3wRes.ok, false);
+assert.match(h3wRes.message, /旧心跳没动/);
+assert.deepEqual(h3wSched.tasks.map((t) => t.id), ['old-own'], '核对失败后旧心跳必须还在、坏的新任务要删掉');
+
 // 包元数据：版本与 locale Markdown 导出
 const pkgExports = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-assert.equal(pkgExports.version, '0.8.0');
+assert.equal(pkgExports.version, '0.8.2');
 assert.equal(pkgExports.exports['./locale/*.md'], './locale/*.md');
 
 // 工程约束：engines 与 locale 里不作出绝对“不联网”承诺
