@@ -1,6 +1,6 @@
 {
   "name": "dsh-fish-pond",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "DSH 养鱼插件：给一条会自己醒来的鱼一个人设、记忆、日记和每小时心跳。",
   "license": "MIT",
   "keywords": [
@@ -44,6 +44,10 @@
     }
   },
   "scripts": {
+    "install:semantic": "npm install --no-save --package-lock=false @huggingface/transformers@4.3.2",
     "test": "node test/smoke.mjs"
+  },
+  "allowScripts": {
+    "onnxruntime-node": true
   }
 }

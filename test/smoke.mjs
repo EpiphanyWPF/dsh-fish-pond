@@ -9,6 +9,7 @@ import { buildWakeRRule, isOwnWakeTask, isPondWakeTask, listAllScheduleTasks, sa
 import { buildBrief } from '../lib/brief.js';
 import { commitRecords } from '../lib/commit.js';
 import { searchMemory } from '../lib/search.js';
+import { searchMemoryHybrid } from '../lib/vector-search.js';
 import { checkPond } from '../lib/check.js';
 import { recentChat, rollRecentChat, refreshTempState, formatTempMd } from '../lib/chat-memory.js';
 import { importSessions } from '../lib/import.js';
@@ -17,6 +18,19 @@ import { scanText } from '../lib/content-filter.js';
 import { isAutoUserText, isSystemText, parseSessionMessages, readSessionTextResult } from '../lib/session-io.js';
 import { acquireLock, releaseLock, runWithLock, normalizeLockKey } from '../lib/lock.js';
 import { createSessionScope, claimsFilePath, claimsDiagnostics, claimSession } from '../lib/pond-scope.js';
+import {
+  captureConversationSignals,
+  captureLayeredPreferences,
+  ensureDecisionIndex,
+  findDecisionConflicts,
+  listDecisions,
+  mutateDecision,
+  pendingLayerCandidates,
+  readEmotions,
+  resetEmotion,
+  reviewLayerCandidate,
+  selectMemoryLayers,
+} from '../lib/memory-system.js';
 
 const oldDshHomeEnv = process.env.DSH_HOME;
 const smokeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fish-pond-home-'));
@@ -25,6 +39,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fish-pond-test-'));
 const root = path.join(tmp, 'dafeiyu');
 const tools = new Map();
 const calls = { created: [], deleted: [] };
+let llmServiceReads = 0;
 
 const schedule = {
   tasks: [],
@@ -66,12 +81,13 @@ const ctx = {
     },
   },
   get(name) {
+    if (name === 'llm') llmServiceReads += 1;
     return name === 'schedule' ? schedule : undefined;
   },
 };
 
 apply(ctx, { dataDir: 'dafeiyu', presetId: 'fish-pond' });
-assert.deepEqual([...tools.keys()].sort(), ['fish_brief', 'fish_check', 'fish_commit', 'fish_import', 'fish_init', 'fish_search']);
+assert.deepEqual([...tools.keys()].sort(), ['fish_brief', 'fish_check', 'fish_commit', 'fish_decision', 'fish_emotion', 'fish_import', 'fish_init', 'fish_layer', 'fish_search']);
 const exec = { agent: { session: { id: 'session-test' } }, signal: new AbortController().signal };
 
 // 1. 未初始化时 fish_brief 给出引导而不是报错
@@ -191,6 +207,7 @@ assert.ok(briefText.length <= 12000);
 
 // 5b. fish_search 按词搜旧事
 const found = await tools.get('fish_search').execute({ query: '小虾' }, exec);
+assert.equal(llmServiceReads, 0, '本地检索不应读取或等待 LLM 服务');
 assert.match(found, /找到 1 条/);
 assert.match(found, /命中 1 个文件\/分段/);
 assert.match(found, /dafeiyu\/memory\/journal\//);
@@ -562,6 +579,112 @@ const write = (dir, rel, body) => {
   fs.writeFileSync(file, body);
   return file;
 };
+
+// New memory system regressions. Ambiguous preferences stay reviewable, short-lived
+// wishes expire, and explicit decisions/emotions can be backfilled without tool calls.
+const memorySystemRoot = extraDir('fish-pond-memory-system-');
+const ambiguousCapture = captureLayeredPreferences(memorySystemRoot, [{ user: '我喜欢无糖豆浆。' }]);
+assert.equal(ambiguousCapture.pending, 1);
+assert.equal(fs.existsSync(path.join(memorySystemRoot, 'memory', 'layers', 'profile.md')), false);
+const pendingCandidate = pendingLayerCandidates(memorySystemRoot)[0];
+assert.match(pendingCandidate.body, /无糖豆浆/);
+reviewLayerCandidate(memorySystemRoot, pendingCandidate.id, 'confirm');
+assert.match(fs.readFileSync(path.join(memorySystemRoot, 'memory', 'layers', 'profile.md'), 'utf8'), /无糖豆浆/);
+const temporaryCapture = captureLayeredPreferences(memorySystemRoot, [{ user: '我希望今天早点回家。' }]);
+assert.equal(temporaryCapture.temporary, 1);
+assert.ok(selectMemoryLayers(memorySystemRoot, '早点回家').some((row) => /temporary.*早点回家/.test(row)));
+assert.equal(captureLayeredPreferences(memorySystemRoot, [{ _id: 'today-wish', user: '我今天想要西瓜。' }]).temporary, 1,
+  '时间状语位于偏好动词之前时也应识别为临时想法');
+const temporaryNow = new Date('2026-01-01T00:00:00.000Z');
+const temporaryRoot = extraDir('fish-pond-temporary-expiry-');
+const temporaryRound = { _sid: 'session-expiry', _id: 'turn-1', user: '我希望今天早点休息。' };
+captureLayeredPreferences(temporaryRoot, [temporaryRound], temporaryNow);
+assert.ok(selectMemoryLayers(temporaryRoot, '早点休息', { now: temporaryNow.getTime() }).length);
+assert.equal(selectMemoryLayers(temporaryRoot, '早点休息', { now: temporaryNow.getTime() + 2 * 86400_000 }).length, 0);
+assert.equal(captureLayeredPreferences(temporaryRoot, [temporaryRound], new Date(temporaryNow.getTime() + 2 * 86400_000)).added, 0,
+  '过期的旧会话回扫不得重新激活临时状态');
+assert.equal(captureLayeredPreferences(temporaryRoot, [{ ...temporaryRound, _id: 'turn-2' }], new Date(temporaryNow.getTime() + 2 * 86400_000)).temporary, 1,
+  '用户在新会话重新表达相同短期想法后应建立新状态');
+const dismissedRoot = extraDir('fish-pond-candidate-dismiss-');
+captureLayeredPreferences(dismissedRoot, [{ user: '我希望你以后提醒我喝水。' }]);
+const dismissed = pendingLayerCandidates(dismissedRoot)[0];
+reviewLayerCandidate(dismissedRoot, dismissed.id, 'dismiss');
+assert.equal(captureLayeredPreferences(dismissedRoot, [{ user: '我希望你以后提醒我喝水。' }]).pending, 0,
+  '已忽略候选不应在每次 brief 里重复出现');
+const directLongTerm = captureLayeredPreferences(memorySystemRoot, [{ user: '我一直喜欢绿茶。' }]);
+assert.equal(directLongTerm.confirmed, 1);
+assert.match(fs.readFileSync(path.join(memorySystemRoot, 'memory', 'layers', 'profile.md'), 'utf8'), /绿茶/);
+const polarityRoot = extraDir('fish-pond-preference-polarity-');
+captureLayeredPreferences(polarityRoot, [
+  { _sid: 's1', _id: 't1', user: '我不喜欢香菜。' },
+  { _sid: 's1', _id: 't2', user: '我喜欢香菜。' },
+  { _sid: 's1', _id: 't3', user: '我一直不习惯早起。' },
+  { _sid: 's1', _id: 't4', user: '我一直习惯早起。' },
+  { _sid: 's1', _id: 't5', user: '以后都不要喊我老板。' },
+], new Date('2026-03-01T00:00:00Z'));
+const polarityCandidates = pendingLayerCandidates(polarityRoot);
+assert.equal(polarityCandidates.length, 2, '相反偏好必须保留不同方向，且进入独立候选');
+assert.ok(polarityCandidates.some((row) => row.body.includes('不喜欢香菜')));
+assert.ok(polarityCandidates.some((row) => row.body.includes('喜欢香菜')));
+const polarityProfile = fs.readFileSync(path.join(polarityRoot, 'memory', 'layers', 'profile.md'), 'utf8');
+assert.match(polarityProfile, /不习惯早起/);
+assert.match(polarityProfile, /习惯早起/);
+assert.match(fs.readFileSync(path.join(polarityRoot, 'memory', 'layers', 'rules.md'), 'utf8'), /不要喊我老板/);
+
+const signalRoot = extraDir('fish-pond-memory-signals-');
+const signalRounds = [{ _sid: 'signal-session', _id: 'signal-turn', user: '我决定把照片备份迁到新磁盘。', assistant: '我现在很安心，也很开心，终于有了可靠的备份。' }];
+const firstSignals = captureConversationSignals(signalRoot, signalRounds);
+assert.equal(firstSignals.decisions, 1);
+assert.equal(firstSignals.emotions, 2);
+assert.equal(captureConversationSignals(signalRoot, signalRounds).decisions, 0, '相同会话回扫不得重复建决策候选');
+assert.equal(captureConversationSignals(signalRoot, signalRounds).emotions, 0, '相同会话回扫不得反复刷新情绪时间');
+assert.equal(listDecisions(signalRoot)[0].status, 'candidate');
+const confirmedSignal = mutateDecision(signalRoot, { action: 'confirm', id: listDecisions(signalRoot)[0].id });
+assert.equal(confirmedSignal.status, 'active');
+assert.equal(readEmotions(signalRoot).some((row) => row.name === '安心'), true);
+assert.equal(readEmotions(signalRoot).some((row) => row.name === '开心'), true, '一轮对话中的多种明确情绪都应补记');
+resetEmotion(signalRoot, '安心');
+assert.equal(captureConversationSignals(signalRoot, signalRounds).emotions, 0, '重置后回扫同一事件不得恢复旧情绪');
+assert.equal(readEmotions(signalRoot).some((row) => row.name === '安心'), false);
+
+const conflictRoot = extraDir('fish-pond-conflict-query-');
+const leftDecision = mutateDecision(conflictRoot, { action: 'record', title: '项目发布安排', keywords: ['发布'], evidence: '会议纪要 A', rationale: '检查窗口', conclusion: '应该本周发布', confidence: 60 });
+mutateDecision(conflictRoot, { action: 'record', title: '右侧独有词部署方案', keywords: ['发布'], evidence: '会议纪要 B', rationale: '风险较高', conclusion: '不应该本周发布', confidence: 55 });
+const rightOnlyConflicts = findDecisionConflicts(conflictRoot, '右侧独有词');
+assert.ok(rightOnlyConflicts.candidates.some((pair) => pair.left === leftDecision.id), '查询命中后一条也应返回整组冲突');
+const samePolarityRoot = extraDir('fish-pond-conflict-polarity-');
+mutateDecision(samePolarityRoot, { action: 'record', title: '备份建议', keywords: ['备份'], evidence: 'a', rationale: 'a', conclusion: '不应该删除备份', confidence: 60 });
+mutateDecision(samePolarityRoot, { action: 'record', title: '备份规则', keywords: ['备份'], evidence: 'b', rationale: 'b', conclusion: '不应该清除备份', confidence: 60 });
+assert.equal(findDecisionConflicts(samePolarityRoot).candidates.length, 0, '两个否定结论不能因子串重叠被误判为冲突');
+
+const vectorRoot = extraDir('fish-pond-vector-search-');
+write(vectorRoot, 'memory/journal/2026-03-02.md', '# 2026-03-02\n\n## 一起吃饭\n今天和小虾一起吃了晚饭，聊到海边。');
+const mockEncoder = async (texts, isQuery = false) => texts.map((text) =>
+  (isQuery ? /棘鱼/.test(text) : /小虾/.test(text)) ? Float32Array.of(1, 0) : Float32Array.of(0, 1));
+const semanticOnly = await searchMemoryHybrid(vectorRoot, '棘鱼', { encoder: mockEncoder, timeoutMs: 5000 });
+assert.equal(semanticOnly.semantic, true);
+assert.ok(semanticOnly.hits.some((hit) => hit.rel === 'memory/journal/2026-03-02.md' && hit.semanticOnly),
+  '语义候选应能补充关键词未命中的记忆');
+const timedOutVector = await searchMemoryHybrid(vectorRoot, '棘鱼', {
+  encoder: () => new Promise(() => {}), timeoutMs: 5,
+});
+assert.equal(timedOutVector.semantic, false, '向量后端超时必须回退，不阻塞本地检索');
+
+const archiveRoot = extraDir('fish-pond-decision-archive-');
+const oldDecisions = Array.from({ length: 2000 }, (_, i) => ({
+  id: `D-${String(i).padStart(4, '0')}`, title: `旧决策 ${i}`, keywords: ['archive'], evidence: `archive-evidence-${i}`,
+  rationale: '旧证据和理由保留', uncertainty: '', conclusion: '保留', confidence: 50, status: 'active',
+  related: [], conflicts: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', history: [],
+}));
+write(archiveRoot, 'memory/decisions.json', JSON.stringify({ version: 1, decisions: oldDecisions }));
+mutateDecision(archiveRoot, { action: 'record', title: '新决策', keywords: ['fresh'], evidence: 'new evidence', rationale: 'new reason', conclusion: '继续', confidence: 60 });
+const archivedData = JSON.parse(fs.readFileSync(path.join(archiveRoot, 'memory', 'decisions.archive.json'), 'utf8'));
+assert.equal(archivedData.decisions[0].id, 'D-0000');
+assert.equal(JSON.parse(fs.readFileSync(path.join(archiveRoot, 'memory', 'decisions.json'), 'utf8')).decisions.length, 2000);
+write(archiveRoot, 'memory/decisions.md', '# deliberately stale index\n');
+assert.ok(searchMemory(archiveRoot, 'archive-evidence-0000').hits.some((hit) => hit.rel === 'memory/decisions-archive.md'));
+assert.doesNotMatch(fs.readFileSync(path.join(archiveRoot, 'memory', 'decisions.md'), 'utf8'), /deliberately stale/);
+assert.equal(ensureDecisionIndex(archiveRoot).rebuilt, false);
 
 // H1：同日 supersede 先分配新编号，再删旧条，新旧 LT 不撞号
 const h1Root = extraDir('fish-pond-h1-');
@@ -3031,7 +3154,7 @@ assert.match(clippedImport.message, /长消息按每条 100 字截断/);
 
 // 包元数据：版本与 locale Markdown 导出
 const pkgExports = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-assert.equal(pkgExports.version, '0.9.0');
+assert.equal(pkgExports.version, '0.10.0');
 assert.equal(pkgExports.exports['./locale/*.md'], './locale/*.md');
 
 // 工程约束：engines 与 locale 里不作出绝对“不联网”承诺
