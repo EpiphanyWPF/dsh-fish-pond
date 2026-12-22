@@ -45,7 +45,7 @@
   },
   "scripts": {
     "install:semantic": "npm install --no-save --package-lock=false @huggingface/transformers@4.3.2",
-    "test": "node test/smoke.mjs"
+    "test": "node test/smoke.mjs && node test/reliability.mjs"
   },
   "allowScripts": {
     "onnxruntime-node": true
