@@ -1316,7 +1316,7 @@ m24Task.target.create.agentPreset = m24Preset;
 m24Task.rrule = '';
 assert.match(await m24Tools.get('fish_check').execute({}, instExec), /缺少作息规则/);
 m24Task.rrule = m24Rule.replace(/TZID=[^:]+/, 'TZID=UTC');
-assert.notEqual(m24Task.rrule, m24Rule);
+assert.match(m24Task.rrule, /TZID=UTC/);
 assert.match(await m24Tools.get('fish_check').execute({}, instExec), /时区对不上/);
 m24Task.rrule = m24Rule;
 
