@@ -29,6 +29,12 @@
 - 如提示未确认，请核对 DSH 定时列表中的任务 ID、工作区和预设。无法分辨的旧任务不会被自动删除。处理完冲突后重试同一操作，无须手动改数据库。
 - 旧历史先做增量导入。强制重导会核对旧正文、清单和实际选中消息。若拒绝替换，请检查来源、日期和截断上限。仅在确定主动缩小范围时使用 `allow_shrink=true`。恢复时先停止写入并另存现状，再将 `memory/backups/` 中同时间戳的强制重导备份 .md 和 .json 分别恢复到 `memory/imported-sessions.md`、`.imported-sessions.json`。滚动备份只有最近五份，重要历史另存一份。
 
+## 0.11.0 改进
+
+- 新增自动记忆注入（auto-inject）：每轮第一步把身份、画像、规则、当前情绪、wake 与待办、最近日记和与当前消息相关的记忆拼成一条上下文，放在该轮消息前面。下一轮替换旧注入、不重复累积；旧注入被压缩移出上下文时改为追加。可用插件配置 `autoInject: false` 关闭，或用 `autoInject.budget` / `autoInject.topK` 调整。
+- 注入消息用插件自有的 source kind `dsh-fish-pond`（form `auto-inject`），不会被 DSH 的 format v4 消息准入拒绝。
+- 插件版本升至 0.11.0。
+
 ## 0.10.0 改进
 
 - 情绪记忆支持多个独立情绪，每项保存强度、原因、开始和更新时间，并按半衰期自然衰减。`fish_emotion` 可查询、更新或重置，brief 会在下一轮带入当前状态，历史写进 `memory/emotions.md`。
